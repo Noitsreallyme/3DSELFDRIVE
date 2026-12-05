@@ -87,7 +87,7 @@ func set_status(t: String) -> void:
 	_pill.text = t
 
 
-func set_perf(fps_render: float, s: SceneState) -> void:
+func set_perf(fps_render: float, s: PerceptionFrame) -> void:
 	_perf.text = "%d fps · net %.0f ms %s · pitch %.1f°" % [roundi(fps_render), s.infer_ms, "GPU" if s.gpu else "CPU", s.pitch_deg]
 
 

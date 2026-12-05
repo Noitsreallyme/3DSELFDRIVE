@@ -1,10 +1,10 @@
 class_name PerceptionSource
 extends Node
-## Feeds SceneStates to the scene. On the phone it reads our Android plugin
+## Feeds PerceptionFrames to the scene. On the phone it reads our Android plugin
 ## (camera -> SDNet -> tracker -> 3D lift). Everywhere else (the editor on your
 ## computer) it replays a recorded drive, so the look can be tuned without a car.
 
-signal state_received(state: SceneState)
+signal state_received(state: PerceptionFrame)
 signal status_changed(text: String)
 
 const PLUGIN := "SDVizPerception"
@@ -18,7 +18,7 @@ var _names := PackedStringArray()
 var _last_frame := -1
 
 # replay
-var _frames: Array = []  # Array[SceneState]
+var _frames: Array = []  # Array[PerceptionFrame]
 var _replay_t := 0.0
 var _replay_i := 0
 
@@ -51,7 +51,7 @@ func _poll_plugin() -> void:
 		_names = PackedStringArray(_plugin.getClassNames())
 		if _names.is_empty():
 			return
-	var s := SceneState.from_packed(_plugin.getLatest(), _names)
+	var s := PerceptionFrame.from_packed(_plugin.getLatest(), _names)
 	if s:
 		state_received.emit(s)
 
@@ -67,7 +67,7 @@ func _load_replay(path: String) -> void:
 			continue
 		var d = JSON.parse_string(line)
 		if d is Dictionary:
-			_frames.append(SceneState.from_dict(d))
+			_frames.append(PerceptionFrame.from_dict(d))
 	status_changed.emit("Replay · %d frames" % _frames.size())
 
 

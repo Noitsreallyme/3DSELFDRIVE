@@ -384,5 +384,90 @@
       1.0
     ],
     "bytes": 1268
+  },
+  "Person": {
+    "file": "models/Person.glb",
+    "nodes": [
+      "Person",
+      "Person_Body"
+    ],
+    "materials": [
+      "Hair",
+      "Helmet",
+      "Pants",
+      "Shirt",
+      "Skin",
+      "Trim"
+    ],
+    "triangles": 504,
+    "size_xyz_m_gltf": [
+      0.598,
+      1.752,
+      0.548
+    ],
+    "bytes": 35088
+  },
+  "Cyclist": {
+    "file": "models/Cyclist.glb",
+    "nodes": [
+      "Cyclist",
+      "Cyclist_Bike",
+      "Cyclist_Rider",
+      "Cyclist_Wheel_F",
+      "Cyclist_Wheel_R"
+    ],
+    "materials": [
+      "Glass",
+      "Hair",
+      "HeadLight",
+      "Helmet",
+      "Paint",
+      "Pants",
+      "Rim",
+      "Shirt",
+      "Skin",
+      "TailLight",
+      "Tire",
+      "Trim"
+    ],
+    "triangles": 1252,
+    "size_xyz_m_gltf": [
+      0.624,
+      1.753,
+      1.72
+    ],
+    "bytes": 75176
+  },
+  "Motorcyclist": {
+    "file": "models/Motorcyclist.glb",
+    "nodes": [
+      "Motorcyclist",
+      "Motorcyclist_Bike",
+      "Motorcyclist_Rider",
+      "Motorcyclist_Wheel_F",
+      "Motorcyclist_Wheel_R"
+    ],
+    "materials": [
+      "Amber",
+      "Glass",
+      "Hair",
+      "HeadLight",
+      "Helmet",
+      "Paint",
+      "Pants",
+      "Rim",
+      "Shirt",
+      "Skin",
+      "TailLight",
+      "Tire",
+      "Trim"
+    ],
+    "triangles": 1644,
+    "size_xyz_m_gltf": [
+      0.735,
+      1.732,
+      2.06
+    ],
+    "bytes": 96628
   }
 }

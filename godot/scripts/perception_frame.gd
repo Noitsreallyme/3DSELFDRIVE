@@ -1,4 +1,4 @@
-class_name SceneState
+class_name PerceptionFrame
 extends RefCounted
 ## One frame of perception output, in the ego frame (meters):
 ## x = right, y = up, z = forward. Godot draws forward as -Z (see main.gd).
@@ -18,10 +18,10 @@ var objects: Array = []
 
 ## From the Android plugin: SceneState.pack() layout
 ## [version, time_s, infer_ms, gpu, fps, pitch, roll, n, n x (id, cls, x, y, z, length, width, height, score)]
-static func from_packed(a: PackedFloat32Array, names: PackedStringArray) -> SceneState:
+static func from_packed(a: PackedFloat32Array, names: PackedStringArray) -> PerceptionFrame:
 	if a.size() < 8:
 		return null
-	var s := SceneState.new()
+	var s := PerceptionFrame.new()
 	s.time_s = a[1]
 	s.infer_ms = a[2]
 	s.gpu = a[3] > 0.5
@@ -44,8 +44,8 @@ static func from_packed(a: PackedFloat32Array, names: PackedStringArray) -> Scen
 
 
 ## From a recorded drive (.jsonl written by Perception.startRecording) or a demo replay.
-static func from_dict(d: Dictionary) -> SceneState:
-	var s := SceneState.new()
+static func from_dict(d: Dictionary) -> PerceptionFrame:
+	var s := PerceptionFrame.new()
 	s.time_s = float(d.get("t", 0)) / 1000.0
 	s.infer_ms = float(d.get("ms", 0))
 	s.pitch_deg = float(d.get("pitch", 0))

@@ -22,7 +22,7 @@ var _off_mat: StandardMaterial3D
 var _speed := -1.0           # m/s, < 0 unknown
 var _speed_seen_at := 0.0
 var _static_hist := {}       # id -> [time_s, z]
-var _last_state: SceneState
+var _last_state: PerceptionFrame
 var _alerted := {}           # alert key -> time
 
 
@@ -41,24 +41,24 @@ func _build_world() -> void:
 	env.background_color = BG
 	env.ambient_light_source = Environment.AMBIENT_SOURCE_COLOR
 	env.ambient_light_color = Color.WHITE
-	env.ambient_light_energy = 0.75
+	env.ambient_light_energy = 0.45
 	env.tonemap_mode = Environment.TONE_MAPPER_LINEAR
 	env.fog_enabled = true
 	env.fog_mode = Environment.FOG_MODE_DEPTH
 	env.fog_light_color = BG
 	env.fog_depth_begin = 45.0
 	env.fog_depth_end = 150.0
-	env.fog_sky_affect = 0.0
+	env.fog_sky_affect = 1.0
 	env.glow_enabled = true   # lamps, brake lights
 	env.glow_intensity = 0.5
-	env.glow_hdr_threshold = 0.9
+	env.glow_hdr_threshold = 1.2  # only emissive lamps glow; pale road must not bloom
 	var we := WorldEnvironment.new()
 	we.environment = env
 	add_child(we)
 
 	var sun := DirectionalLight3D.new()
 	sun.rotation_degrees = Vector3(-60, 30, 0)
-	sun.light_energy = 0.9
+	sun.light_energy = 0.8
 	sun.shadow_enabled = true
 	sun.shadow_opacity = 0.35   # soft, pale contact shadows like the reference
 	sun.directional_shadow_max_distance = 90.0
@@ -100,7 +100,7 @@ static func to_godot(p: Vector3) -> Vector3:
 	return Vector3(p.x, p.y, -p.z)
 
 
-func _on_state(s: SceneState) -> void:
+func _on_state(s: PerceptionFrame) -> void:
 	_last_state = s
 	var now := Time.get_ticks_msec() / 1000.0
 	_update_speed(s, now)
@@ -123,7 +123,7 @@ func _on_state(s: SceneState) -> void:
 
 
 ## Ego speed: when we drive, stationary things (lights, signs, cones) approach at our speed.
-func _update_speed(s: SceneState, now: float) -> void:
+func _update_speed(s: PerceptionFrame, now: float) -> void:
 	if s.speed_mps >= 0.0:
 		_speed = s.speed_mps
 		_speed_seen_at = now
@@ -137,7 +137,7 @@ func _update_speed(s: SceneState, now: float) -> void:
 			seen[id] = true
 			if _static_hist.has(id):
 				var h: Array = _static_hist[id]
-				var dt := s.time_s - float(h[0])
+				var dt: float = s.time_s - float(h[0])
 				if dt > 0.05 and dt < 1.0:
 					samples.append((float(h[1]) - z) / dt)
 			_static_hist[id] = [s.time_s, z]
@@ -153,7 +153,7 @@ func _update_speed(s: SceneState, now: float) -> void:
 		_speed = -1.0  # no reference objects for a while: say "unknown", don't guess
 
 
-func _alerts(s: SceneState, now: float) -> void:
+func _alerts(s: PerceptionFrame, now: float) -> void:
 	for o in s.objects:
 		var p: Vector3 = o["pos"]
 		if p.z > 70.0 or absf(p.x) > 6.0:

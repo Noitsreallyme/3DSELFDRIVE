@@ -62,3 +62,10 @@ Look: light dashboard theme (pale road, dark glossy ego car, grey traffic), see 
 Markings sit 6 mm above y = 0 to avoid z-fighting with the road; still use a small polygon offset.
 For the procedural lane ribbons from the lane model you can skip these meshes and just reuse the
 `Marking_White` / `Marking_Yellow` colours.
+
+## People
+
+- `Person`: 1.75 m pedestrian, mid-stride, faces +Z. Node `Person_Body`; materials `Shirt` (swappable like `Paint`), `Pants`, `Skin`, `Hair`, `Trim`.
+- `Cyclist`: bicycle + rider. Nodes `Cyclist_Bike` (`Paint` frame), `Cyclist_Rider`, `Cyclist_Wheel_F/R` (open spoked wheels, hub origin, spin about X).
+- `Motorcyclist`: motorcycle + rider. Nodes `Motorcyclist_Bike`, `Motorcyclist_Rider`, `Motorcyclist_Wheel_F/R`.
+- Detector classes: person → Person, bicycle → Cyclist, motorcycle → Motorcyclist.

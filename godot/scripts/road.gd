@@ -13,9 +13,14 @@ const DASH_PERIOD := 12.0  # US: 3 m dash + 9 m gap
 
 var _dash_mm: MultiMeshInstance3D
 var _offset := 0.0
+# Light theme: white paint vanishes on the pale road, so markings are drawn as soft grey lines.
+var _line_mat: StandardMaterial3D
 
 
 func _ready() -> void:
+	_line_mat = StandardMaterial3D.new()
+	_line_mat.albedo_color = Color("9aa3a8")
+	_line_mat.roughness = 1.0
 	var length := NEAR_Z - FAR_Z
 	var mid_z := (NEAR_Z + FAR_Z) / 2.0
 	var left_edge := -LANE_W * (LANES_LEFT + 0.5)
@@ -47,6 +52,7 @@ func _ready() -> void:
 	for x in [left_edge, right_edge]:
 		var mi := MeshInstance3D.new()
 		mi.mesh = solid
+		mi.material_override = _line_mat
 		mi.position = Vector3(x, 0, mid_z)
 		mi.scale = Vector3(1, 1, length)
 		add_child(mi)
@@ -79,6 +85,7 @@ func _ready() -> void:
 			k += 1
 	_dash_mm = MultiMeshInstance3D.new()
 	_dash_mm.multimesh = mm
+	_dash_mm.material_override = _line_mat
 	add_child(_dash_mm)
 
 
