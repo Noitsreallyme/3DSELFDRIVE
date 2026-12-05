@@ -48,8 +48,10 @@ Export from CVAT as "YOLO 1.1" and unzip to `/workspace/data/own/`.
 cd /workspace/sdviz
 bash runpod/setup.sh                                   # deps + NCNN int8 tools (pinned to the app's NCNN release)
 bash runpod/get_bdd100k.sh /workspace/data/bdd100k     # ETH mirror, else Berkeley (md5-checked), ~6 GB
-bash runpod/pipeline.sh                                # convert → train from scratch → fine-tune → export → INT8 → check
+bash runpod/train_all.sh                               # detector + lane model at the same time on the one GPU (background)
+tail -f logs/det.log logs/lanes.log                    # progress; `bash runpod/train_all.sh stop` stops both
 ```
+(`bash runpod/pipeline.sh` / `bash runpod/pipeline_lanes.sh` run either one on its own.)
 From scratch needs a long run: plan **~12–16 h on a 3090/4090-class pod** for stage A (120 epochs over ~70k frames).
 `EPOCHS_A=40 bash runpod/pipeline.sh` gives a usable first model in ~4–5 h.
 
@@ -57,10 +59,17 @@ From scratch needs a long run: plan **~12–16 h on a 3090/4090-class pod** for 
 ```bash
 bash runpod/pipeline_lanes.sh      # BDD100K lane labels -> SDLane from scratch -> NCNN INT8
 ```
-SDLane is our row-anchor lane model: for 18 image rows × 4 lines (left-left, ego-left, ego-right,
-right-right) it picks which of 100 cells the line crosses (or "absent"), plus each line's type
-(solid/dashed, white/yellow). ~4–5 h for 60 epochs. Optional extra data: TuSimple under
+SDLane is our row-anchor lane model: for 18 image rows × 6 lines (left-left, ego-left, ego-right,
+right-right, left road edge, right road edge) it picks which of 100 cells the line crosses (or "absent"),
+plus each line's type (solid / dashed / double, white / yellow, other; BDD labels dotted lines as
+dashed), plus the row of the nearest stop line and crosswalk. ~4–5 h for 60 epochs.
+`python data/convert_lanes.py stats /workspace/data/lanes/v2_bdd_train` shows label coverage. Optional extra data: TuSimple under
 `/workspace/data/tusimple` is picked up automatically.
+
+### Data licenses
+BDD100K data and labels are licensed for educational, research and not-for-profit use only
+(see `docs/DATA_LICENSES.md`). Models trained on it are fine for this prototype; before selling
+anything, get a commercial license from UC Berkeley or retrain on data you own.
 
 ### 3. Debug app: verify the model and distances (Android Studio)
 ```bash

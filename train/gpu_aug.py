@@ -76,27 +76,36 @@ class GpuAssembler:
     @torch.no_grad()
     def __call__(self, meta) -> torch.Tensor:
         B = meta["B"]
-        canvas = torch.full((B, 3, self.h, self.w), FILL, device=self.dev)
-        datas = [torch.frombuffer(bytearray(b), dtype=torch.uint8) for _, b, _, _ in meta["parts"]]
-        if datas:
+        parts = meta["parts"]
+        acc = torch.zeros((B, 3, self.h, self.w), device=self.dev)  # (pixel - FILL), 0 = empty
+        if parts:
+            datas = [torch.frombuffer(bytearray(b), dtype=torch.uint8) for _, b, _, _ in parts]
             imgs = decode_jpeg(datas, mode=ImageReadMode.RGB, device=self.dev)
-        for (si, _, M, rect), img in zip(meta["parts"], imgs):
-            x1, y1, x2, y2 = rect
-            if x2 <= x1 or y2 <= y1:
-                continue
-            _, ih, iw = img.shape
-            # inverse affine: canvas px -> source px
-            A = np.vstack([np.asarray(M, np.float64), [0, 0, 1]])
-            inv = torch.as_tensor(np.linalg.inv(A)[:2], dtype=torch.float32, device=self.dev)
-            g = self.grid_px[y1:y2, x1:x2] @ inv.T                     # [h, w, 2] source px
-            g = torch.stack([g[..., 0] / iw * 2 - 1, g[..., 1] / ih * 2 - 1], -1)  # -> [-1, 1]
-            src = img.float().unsqueeze(0) - FILL                      # pad with FILL via zero padding
-            sc = float(M[0][0])
-            if sc < 0.9:  # big downscale: pre-shrink with antialiasing (grid coords are normalized, so unchanged)
-                src = F.interpolate(src, size=(max(1, round(ih * sc)), max(1, round(iw * sc))),
-                                    mode="bilinear", antialias=True, align_corners=False)
-            out = F.grid_sample(src, g.unsqueeze(0), mode="bilinear", padding_mode="zeros", align_corners=False)
-            canvas[si, :, y1:y2, x1:x2] = out[0] + FILL
+            # group parts by source size (BDD: all 1280x720) -> one batched grid_sample per group
+            groups: dict = {}
+            for k, img in enumerate(imgs):
+                groups.setdefault(tuple(img.shape[1:]), []).append(k)
+            for (ih, iw), ks in groups.items():
+                src = torch.stack([imgs[k] for k in ks]).float() - FILL           # [P,3,ih,iw]
+                Ms = np.stack([np.vstack([np.asarray(parts[k][2], np.float64), [0, 0, 1]]) for k in ks])
+                inv = torch.as_tensor(np.linalg.inv(Ms)[:, :2], dtype=torch.float32, device=self.dev)  # [P,2,3]
+                # antialias: integer average-pool pre-shrink by the group's smallest downscale
+                sc = float(min(abs(parts[k][2][0][0]) for k in ks))
+                f = int(1.0 / sc) if sc < 0.5 else 1
+                if f > 1:
+                    src = F.avg_pool2d(src, f, f, ceil_mode=True)
+                g = torch.einsum("hwc,pdc->phwd", self.grid_px, inv)               # [P,H,W,2] source px
+                g = torch.stack([g[..., 0] / iw * 2 - 1, g[..., 1] / ih * 2 - 1], -1)
+                out = F.grid_sample(src, g, mode="bilinear", padding_mode="zeros", align_corners=False)
+                # clip each part to its canvas rect (mosaic quadrants), then add into its sample
+                rects = torch.tensor([parts[k][3] for k in ks], device=self.dev, dtype=torch.float32)
+                xs = self.grid_px[0, :, 0].view(1, 1, -1)
+                ys = self.grid_px[:, 0, 1].view(1, -1, 1)
+                m = ((xs >= rects[:, 0, None, None]) & (xs < rects[:, 2, None, None]) &
+                     (ys >= rects[:, 1, None, None]) & (ys < rects[:, 3, None, None])).unsqueeze(1)
+                si = torch.tensor([parts[k][0] for k in ks], device=self.dev)
+                acc.index_add_(0, si, out * m)
+        canvas = acc + FILL
         # flips
         f = meta["flip"].to(self.dev)
         if f.any():

@@ -72,6 +72,20 @@ def preflight(ds, name: str, n: int = 400) -> None:
                          "Rebuild the dataset with data/build_dataset.py.")
 
 
+def maybe_compile(model, mode: str, dev):
+    """torch.compile for training speed; falls back to eager if it isn't available/stable here.
+    EMA, eval and checkpoints keep using the plain module (no _orig_mod key prefixes)."""
+    if mode == "off" or (mode == "auto" and dev.type != "cuda"):
+        return model
+    try:
+        c = torch.compile(model)
+        print("torch.compile: on")
+        return c
+    except Exception as e:  # noqa: BLE001
+        print(f"torch.compile unavailable ({e}); running eager")
+        return model
+
+
 def to_device(batch, dev, asm):
     """CPU path: (images, targets). GPU path: (meta, targets) -> images assembled on the GPU."""
     x, t = batch
@@ -103,8 +117,9 @@ def main() -> int:
     ap.add_argument("--imgsz", type=int, default=416)
     ap.add_argument("--width", type=float, default=1.0, help="backbone width multiplier (0.75 for weak phones)")
     ap.add_argument("--epochs", type=int, default=120)
-    ap.add_argument("--batch", type=int, default=64)
-    ap.add_argument("--lr", type=float, default=2e-3)
+    ap.add_argument("--batch", type=int, default=128)
+    ap.add_argument("--lr", type=float, default=0.0, help="default: 2e-3 scaled by sqrt(batch/64)")
+    ap.add_argument("--compile", choices=["auto", "on", "off"], default="auto", help="torch.compile the model (auto = on with CUDA)")
     ap.add_argument("--wd", type=float, default=5e-4)
     ap.add_argument("--warmup", type=int, default=3, help="warmup epochs")
     ap.add_argument("--mosaic", type=float, default=0.5)
@@ -134,14 +149,17 @@ def main() -> int:
     val_ds = DriveDataset(root / cfg["val"], args.imgsz, nc, train=False, gpu=gpu_data)
     asm = GpuAssembler(args.imgsz, args.imgsz, dev) if gpu_data else None
     kw = dict(num_workers=workers, pin_memory=True, collate_fn=collate if gpu_data else None,
-              persistent_workers=workers > 0, prefetch_factor=4 if workers > 0 else None)
+              persistent_workers=workers > 0, prefetch_factor=8 if workers > 0 else None)
     tl = DataLoader(train_ds, args.batch, shuffle=True, drop_last=len(train_ds) > args.batch, **kw)
     vl = DataLoader(val_ds, args.batch, shuffle=False, **kw)
 
     preflight(train_ds, "train")
     preflight(val_ds, "val")
 
-    model = SDNet(nc, width=args.width).to(dev)
+    if not args.lr:
+        args.lr = 2e-3 * (args.batch / 64) ** 0.5
+    print(f"batch {args.batch}, lr {args.lr:.2e}")
+    model = SDNet(nc, width=args.width).to(dev).to(memory_format=torch.channels_last)
     if args.init:
         sd = torch.load(args.init, map_location="cpu")["model"]
         own = model.state_dict()
@@ -166,6 +184,7 @@ def main() -> int:
     use_amp = dev.type == "cuda"
     scaler = torch.amp.GradScaler("cuda", enabled=use_amp)
     ema = EMA(model)
+    fwd = maybe_compile(model, args.compile, dev)
     args.out.mkdir(parents=True, exist_ok=True)
     meta = {"names": names, "imgsz": args.imgsz, "width": args.width, "stride": SDNet.stride}
     (args.out / "meta.json").write_text(json.dumps(meta, indent=2))
@@ -182,8 +201,9 @@ def main() -> int:
             for g in opt.param_groups:
                 g["lr"] = lr_at(step)
             x, t = to_device(batch, dev, asm)
+            x = x.contiguous(memory_format=torch.channels_last)
             with torch.autocast(dev.type, dtype=torch.float16, enabled=use_amp):
-                out = model(x)
+                out = fwd(x)
             loss, parts = sdnet_loss(out, t)
             opt.zero_grad(set_to_none=True)
             scaler.scale(loss).backward()

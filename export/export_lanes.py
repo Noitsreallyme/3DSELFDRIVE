@@ -6,7 +6,8 @@
     python export/export_lanes.py runs/lanes/best.pt --out deploy_lanes --check-list <val.txt>
 
 Input: RGB 0..255, 1x3xHxW, image *stretched* to WxH (no letterbox).
-Output out0: flat [(G+1)*R*4 location probs (layout [G+1][R][4]) | 5*4 type probs ([5][4])].
+Output out0: flat [(G+1)*R*S location probs ([G+1][R][S]) | (T+1)*S type probs ([T+1][S]) | (R+1)*2 cross probs ([R+1][2])]
+with S = 6 slots (4 lane lines + 2 road edges), T = 7 line types, cross = stop line / crosswalk row or absent.
 """
 from __future__ import annotations
 
@@ -25,9 +26,10 @@ HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE.parent / "train"))
 sys.path.insert(0, str(HERE.parent / "data"))
 from common import list_images  # noqa: E402
-from lane_model import NUM_SLOTS, NUM_TYPES, LaneConfig, LaneExportWrapper, SDLane  # noqa: E402
+from lane_model import (CROSS_NAMES, NUM_CROSS, NUM_SLOTS, NUM_TYPES, SLOT_NAMES, TYPE_NAMES,  # noqa: E402
+                        LaneConfig, LaneExportWrapper, SDLane)
 
-TYPES = ["solid_white", "dashed_white", "solid_yellow", "dashed_yellow", "none"]
+TYPES = TYPE_NAMES + ["none"]
 
 
 def load(ckpt: Path):
@@ -86,12 +88,17 @@ def main() -> int:
     except ImportError:
         pass
 
+    n_loc = (cfg.cells + 1) * cfg.rows * NUM_SLOTS
+    n_typ = (NUM_TYPES + 1) * NUM_SLOTS
+    n_cross = (cfg.rows + 1) * NUM_CROSS
+    assert ref.size == n_loc + n_typ + n_cross
     (D / "sdlane.json").write_text(json.dumps({
         "model": "sdlane", "input": "in0", "output": "out0", "w": cfg.w, "h": cfg.h, "resize": "stretch",
         "pixel": "RGB", "range": "0-255", "rows": cfg.rows, "cells": cfg.cells, "row_top": cfg.row_top,
-        "slots": ["left-left", "ego-left", "ego-right", "right-right"], "types": TYPES,
-        "layout": {"loc": [0, (cfg.cells + 1) * cfg.rows * NUM_SLOTS], "loc_shape": [cfg.cells + 1, cfg.rows, NUM_SLOTS],
-                   "type_shape": [NUM_TYPES + 1, NUM_SLOTS]},
+        "slots": SLOT_NAMES, "types": TYPES, "cross": CROSS_NAMES, "version": 2,
+        "layout": {"loc": [0, n_loc], "loc_shape": [cfg.cells + 1, cfg.rows, NUM_SLOTS],
+                   "type": [n_loc, n_loc + n_typ], "type_shape": [NUM_TYPES + 1, NUM_SLOTS],
+                   "cross": [n_loc + n_typ, n_loc + n_typ + n_cross], "cross_shape": [cfg.rows + 1, NUM_CROSS]},
     }, indent=2))
 
     if args.calib_src:

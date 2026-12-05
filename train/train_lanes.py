@@ -5,8 +5,10 @@
 
 --list-dir must hold train.txt / val.txt listing lane JSONs (runpod/pipeline_lanes.sh makes them).
 Metrics (val): row accuracy = GT rows predicted within 20 px (at 1280 px width) / GT rows;
-false-row rate = predicted rows where there is no line / predicted rows; type accuracy per line.
-Rough 3090/4090 budget at 384x224, batch 64: ~70k images/epoch ~ 4-5 min -> 60 epochs ~ 4-5 h.
+false-row rate = predicted rows where there is no line / predicted rows; type accuracy per line
+(7 types incl. double white / double yellow, solid vs dashed); cross-acc = stop line / crosswalk
+correctly absent, or present within 1 anchor row.
+Rough 3090 budget at 384x224, batch 128: ~70k images/epoch ~ 4-5 min -> 60 epochs ~ 4-5 h.
 """
 from __future__ import annotations
 
@@ -27,10 +29,10 @@ from common import usable_cpus  # noqa: E402
 from gpu_aug import GpuAssembler, collate  # noqa: E402
 from lane_data import LaneDataset  # noqa: E402
 from lane_model import NUM_TYPES, LaneConfig, SDLane  # noqa: E402
-from train import EMA, to_device  # noqa: E402
+from train import EMA, maybe_compile, to_device  # noqa: E402
 
 
-def lane_loss(loc, typ, t, cfg: LaneConfig, w_exp=0.5, w_typ=0.3):
+def lane_loss(loc, typ, cross, t, cfg: LaneConfig, w_exp=0.5, w_typ=0.3, w_cross=0.3):
     G = cfg.cells
     gt = t["loc"]  # [B, R, S]
     l_cls = F.cross_entropy(loc.float(), gt, weight=None)
@@ -45,8 +47,11 @@ def lane_loss(loc, typ, t, cfg: LaneConfig, w_exp=0.5, w_typ=0.3):
     l_sim = d.abs().sum(1).mean() * 0.1
     tl = F.cross_entropy(typ.float(), t["typ"], reduction="none")  # [B, S]
     l_typ = (tl * t["typ_known"]).sum() / t["typ_known"].sum().clamp(min=1)
-    total = l_cls + w_exp * l_exp + l_sim + w_typ * l_typ
-    return total, {"cls": l_cls.item(), "exp": float(l_exp), "sim": l_sim.item(), "typ": l_typ.item()}
+    xl = F.cross_entropy(cross.float(), t["cross"], reduction="none")  # [B, K]
+    xk = t["cross_known"].view(-1, 1).expand_as(xl)
+    l_x = (xl * xk).sum() / xk.sum().clamp(min=1)
+    total = l_cls + w_exp * l_exp + l_sim + w_typ * l_typ + w_cross * l_x
+    return total, {"cls": l_cls.item(), "exp": float(l_exp), "sim": l_sim.item(), "typ": l_typ.item(), "cross": l_x.item()}
 
 
 @torch.no_grad()
@@ -55,10 +60,12 @@ def evaluate(model, loader, dev, cfg: LaneConfig, asm=None):
     G = cfg.cells
     hit = gt_rows = pred_rows = false_rows = 0
     typ_ok = typ_n = 0
+    x_ok = x_n = 0
+    R = cfg.rows
     for batch in loader:
         x, t = to_device(batch, dev, asm)
         t = {k: v.cpu() for k, v in t.items()}
-        loc, typ = model(x)
+        loc, typ, cross = model(x)
         prob = torch.softmax(loc.float(), 1).cpu()
         gt = t["loc"]
         present = prob[:, G] < 0.5                                   # [B, R, S]
@@ -74,9 +81,14 @@ def evaluate(model, loader, dev, cfg: LaneConfig, asm=None):
         known = (t["typ_known"] > 0) & (t["typ"] < NUM_TYPES)
         typ_ok += (tp == t["typ"])[known].sum().item()
         typ_n += known.sum().item()
+        xp, xg = cross.argmax(1).cpu(), t["cross"]                    # [B, K]
+        ok = ((xp == R) & (xg == R)) | ((xp < R) & (xg < R) & ((xp - xg).abs() <= 1))
+        kn = (t["cross_known"] > 0).view(-1, 1).expand_as(ok)
+        x_ok += ok[kn].sum().item()
+        x_n += kn.sum().item()
     acc = hit / max(gt_rows, 1)
     fr = false_rows / max(pred_rows, 1)
-    return acc, fr, typ_ok / max(typ_n, 1)
+    return acc, fr, typ_ok / max(typ_n, 1), x_ok / max(x_n, 1)
 
 
 def main() -> int:
@@ -89,8 +101,9 @@ def main() -> int:
     ap.add_argument("--cells", type=int, default=100)
     ap.add_argument("--width", type=float, default=1.0)
     ap.add_argument("--epochs", type=int, default=60)
-    ap.add_argument("--batch", type=int, default=64)
-    ap.add_argument("--lr", type=float, default=2e-3)
+    ap.add_argument("--batch", type=int, default=128)
+    ap.add_argument("--lr", type=float, default=0.0, help="default: 2e-3 scaled by sqrt(batch/64)")
+    ap.add_argument("--compile", choices=["auto", "on", "off"], default="auto", help="torch.compile the model (auto = on with CUDA)")
     ap.add_argument("--wd", type=float, default=5e-4)
     ap.add_argument("--warmup", type=int, default=2)
     ap.add_argument("--workers", type=int, default=0, help="default: CPUs allowed by the container quota - 1")
@@ -113,11 +126,14 @@ def main() -> int:
     va = LaneDataset(args.list_dir / "val.txt", cfg, train=False, gpu=gpu_data)
     asm = GpuAssembler(cfg.w, cfg.h, dev) if gpu_data else None
     kw = dict(num_workers=workers, pin_memory=True, collate_fn=collate if gpu_data else None,
-              persistent_workers=workers > 0, prefetch_factor=4 if workers > 0 else None)
+              persistent_workers=workers > 0, prefetch_factor=8 if workers > 0 else None)
     tl = DataLoader(tr, args.batch, shuffle=True, drop_last=len(tr) > args.batch, **kw)
     vl = DataLoader(va, args.batch, shuffle=False, **kw)
 
-    model = SDLane(cfg, args.width).to(dev)
+    if not args.lr:
+        args.lr = 2e-3 * (args.batch / 64) ** 0.5
+    print(f"batch {args.batch}, lr {args.lr:.2e}")
+    model = SDLane(cfg, args.width).to(dev).to(memory_format=torch.channels_last)
     if args.init:
         sd = torch.load(args.init, map_location="cpu")["model"]
         own = model.state_dict()
@@ -136,6 +152,7 @@ def main() -> int:
     amp = dev.type == "cuda"
     scaler = torch.amp.GradScaler("cuda", enabled=amp)
     ema = EMA(model, tau=1000)
+    fwd = maybe_compile(model, args.compile, dev)
     args.out.mkdir(parents=True, exist_ok=True)
     meta = {"cfg": cfg.to_dict(), "width": args.width}
     (args.out / "meta.json").write_text(json.dumps(meta, indent=2))
@@ -150,9 +167,10 @@ def main() -> int:
             for g in opt.param_groups:
                 g["lr"] = lr_at(step)
             x, t = to_device(batch, dev, asm)
+            x = x.contiguous(memory_format=torch.channels_last)
             with torch.autocast(dev.type, dtype=torch.float16, enabled=amp):
-                loc, typ = model(x)
-            loss, parts = lane_loss(loc, typ, t, cfg)
+                loc, typ, cross = fwd(x)
+            loss, parts = lane_loss(loc, typ, cross, t, cfg)
             opt.zero_grad(set_to_none=True)
             scaler.scale(loss).backward()
             scaler.unscale_(opt)
@@ -172,8 +190,8 @@ def main() -> int:
         ck = {"model": ema.m.state_dict(), "meta": meta, "epoch": ep + 1}
         torch.save(ck, args.out / "last.pt")
         if (ep + 1) % args.eval_every == 0 or ep + 1 == args.epochs:
-            acc, fr, ta = evaluate(ema.m, vl, dev, cfg, asm)
-            print(f"  val row-acc={acc:.4f} false-rows={fr:.4f} type-acc={ta:.4f}", flush=True)
+            acc, fr, ta, xa = evaluate(ema.m, vl, dev, cfg, asm)
+            print(f"  val row-acc={acc:.4f} false-rows={fr:.4f} type-acc={ta:.4f} cross-acc={xa:.4f}", flush=True)
             score = acc - fr
             if score > best:
                 best = score

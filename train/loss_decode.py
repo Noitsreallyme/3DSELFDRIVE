@@ -20,7 +20,7 @@ def focal_loss(logits: torch.Tensor, gt: torch.Tensor, alpha: float = 2.0, beta:
 def gather(feat: torch.Tensor, ind: torch.Tensor) -> torch.Tensor:
     """feat [B,C,H,W], ind [B,K] -> [B,K,C]"""
     B, C = feat.shape[:2]
-    f = feat.view(B, C, -1).permute(0, 2, 1)
+    f = feat.reshape(B, C, -1).permute(0, 2, 1)
     return f.gather(1, ind.unsqueeze(2).expand(-1, -1, C))
 
 
@@ -44,7 +44,7 @@ def decode(hm_prob: torch.Tensor, wh: torch.Tensor, off_prob: torch.Tensor, stri
     Peak picking = 3x3 max-pool equality, which replaces NMS."""
     B, C, H, W = hm_prob.shape
     peaks = (hm_prob == F.max_pool2d(hm_prob, 3, 1, 1)).float() * hm_prob
-    scores, idx = peaks.view(B, -1).topk(min(topk, C * H * W))
+    scores, idx = peaks.reshape(B, -1).topk(min(topk, C * H * W))
     cls = idx // (H * W)
     pix = idx % (H * W)
     ys, xs = (pix // W).float(), (pix % W).float()
@@ -52,8 +52,8 @@ def decode(hm_prob: torch.Tensor, wh: torch.Tensor, off_prob: torch.Tensor, stri
     for b in range(B):
         k = scores[b] >= conf
         p = pix[b][k]
-        o = off_prob[b].view(2, -1)[:, p]
-        s = wh[b].view(2, -1)[:, p].float().exp()
+        o = off_prob[b].reshape(2, -1)[:, p]
+        s = wh[b].reshape(2, -1)[:, p].float().exp()
         cx = (xs[b][k] + o[0]) * stride
         cy = (ys[b][k] + o[1]) * stride
         bw, bh = s[0] * stride, s[1] * stride
