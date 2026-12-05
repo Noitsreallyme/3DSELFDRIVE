@@ -1,0 +1,98 @@
+package dev.sdviz.godot
+
+import android.Manifest
+import android.content.pm.PackageManager
+import android.util.Log
+import androidx.lifecycle.LifecycleOwner
+import dev.sdviz.perception.Perception
+import org.godotengine.godot.Godot
+import org.godotengine.godot.plugin.GodotPlugin
+import org.godotengine.godot.plugin.SignalInfo
+import org.godotengine.godot.plugin.UsedByGodot
+import java.util.concurrent.atomic.AtomicReference
+
+/**
+ * GDScript side (see godot/scripts/perception_source.gd):
+ *
+ *   var p = Engine.get_singleton("SDVizPerception")
+ *   p.start()
+ *   func _process(_d): var a: PackedFloat32Array = p.getLatest()   # SceneState.pack() layout
+ *
+ * Polling keeps all engine calls on Godot's own thread; the camera/NN run on a
+ * background thread and only swap an atomic reference.
+ */
+class SDVizPlugin(godot: Godot) : GodotPlugin(godot) {
+    private var perception: Perception? = null
+    private val latest = AtomicReference(FloatArray(0))
+    @Volatile private var frames = 0L
+    private var pendingStart = false
+
+    override fun getPluginName() = "SDVizPerception"
+
+    override fun getPluginSignals(): Set<SignalInfo> = setOf(
+        SignalInfo("perception_error", String::class.java),
+        SignalInfo("perception_started"),
+    )
+
+    @UsedByGodot
+    fun start(): Boolean {
+        val act = activity ?: return false
+        if (act.checkSelfPermission(Manifest.permission.CAMERA) != PackageManager.PERMISSION_GRANTED) {
+            pendingStart = true
+            act.requestPermissions(arrayOf(Manifest.permission.CAMERA), REQ)
+            return false
+        }
+        act.runOnUiThread {
+            try {
+                val p = perception ?: Perception(act) { s -> latest.set(s.pack()); frames++ }.also { perception = it }
+                p.start(act as LifecycleOwner)
+                emitSignal("perception_started")
+            } catch (e: Exception) {
+                Log.e(TAG, "start failed", e)
+                emitSignal("perception_error", e.message ?: e.toString())
+            }
+        }
+        return true
+    }
+
+    /** Latest packed SceneState (empty until the first frame). */
+    @UsedByGodot
+    fun getLatest(): FloatArray = latest.get()
+
+    /** Increments once per processed camera frame; lets GDScript skip duplicate states. */
+    @UsedByGodot
+    fun getFrameCount(): Long = frames
+
+    @UsedByGodot
+    fun getClassNames(): Array<String> = perception?.names?.toTypedArray() ?: emptyArray()
+
+    @UsedByGodot
+    fun startRecording(): String = perception?.startRecording()?.absolutePath ?: ""
+
+    @UsedByGodot
+    fun stopRecording() { perception?.stopRecording() }
+
+    /** Live calibration edits from an in-app settings panel. */
+    @UsedByGodot
+    fun setMount(camHeight: Float, pitchOffsetDeg: Float, lateralOffset: Float) {
+        val p = perception ?: return
+        p.calibration = p.calibration.copy(camHeight = camHeight, pitchOffsetDeg = pitchOffsetDeg, lateralOffset = lateralOffset)
+    }
+
+    override fun onMainRequestPermissionsResult(requestCode: Int, permissions: Array<out String>?, grantResults: IntArray?) {
+        if (requestCode == REQ && pendingStart) {
+            pendingStart = false
+            if (grantResults?.firstOrNull() == PackageManager.PERMISSION_GRANTED) start()
+            else emitSignal("perception_error", "camera permission denied")
+        }
+    }
+
+    override fun onMainDestroy() {
+        perception?.stop()
+    }
+
+    companion object {
+        private const val TAG = "SDVizPlugin"
+        private const val REQ = 4711
+    }
+}

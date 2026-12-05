@@ -1,0 +1,1 @@
+-keep class dev.sdviz.perception.Detector { native <methods>; }

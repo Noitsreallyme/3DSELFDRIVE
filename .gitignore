@@ -8,8 +8,8 @@ android/build/
 android/app/build/
 android/app/.cxx/
 android/local.properties
-android/app/src/main/cpp/ncnn-*/
-android/app/src/main/assets/sdnet*
+android/perception/src/main/cpp/ncnn-*/
+android/models/sdnet*
 godot/.godot/
 godot/android/build/
 *.zip

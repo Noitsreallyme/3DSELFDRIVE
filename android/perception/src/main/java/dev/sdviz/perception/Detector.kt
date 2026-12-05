@@ -1,4 +1,4 @@
-package dev.sdviz.app
+package dev.sdviz.perception
 
 import android.content.res.AssetManager
 import org.json.JSONObject
@@ -13,22 +13,36 @@ class DetectResult(val dets: List<Det>, val inferMs: Float, val gpu: Boolean)
  * Thin Kotlin wrapper over our C++ SDNet runtime (cpp/sdnet.cpp).
  * Model files + sdnet.json come from export/export.py and export/quantize.sh.
  */
-class Detector(assets: AssetManager, useGpu: Boolean = true, threads: Int = 0) {
+class Detector(private val assets: AssetManager, useGpu: Boolean = true, private val threads: Int = 0) {
     val names: List<String>
     val imgsz: Int
+    private val stride: Int
+    private val modelBase: String
+    var gpu = false
+        private set
 
     init {
         val meta = JSONObject(assets.open("sdnet.json").bufferedReader().readText())
         val arr = meta.getJSONArray("names")
         names = List(arr.length()) { arr.getString(it) }
         imgsz = meta.getInt("imgsz")
-        val param = if (assetExists(assets, "sdnet-int8.ncnn.param")) "sdnet-int8.ncnn" else "sdnet.ncnn"
-        check(nativeLoad(assets, "$param.param", "$param.bin", imgsz, meta.getInt("stride"), names.size, useGpu, threads)) {
-            "failed to load $param from assets"
+        stride = meta.getInt("stride")
+        modelBase = if (assetExists(assets, "sdnet-int8.ncnn.param")) "sdnet-int8.ncnn" else "sdnet.ncnn"
+        load(useGpu)
+    }
+
+    /** (Re)load on GPU (Vulkan) or CPU. Returns whether the GPU is actually in use. */
+    @Synchronized
+    fun load(useGpu: Boolean): Boolean {
+        check(nativeLoad(assets, "$modelBase.param", "$modelBase.bin", imgsz, stride, names.size, useGpu, threads)) {
+            "failed to load $modelBase from assets"
         }
+        gpu = useGpu
+        return useGpu
     }
 
     /** rgba must be a direct buffer (CameraX RGBA_8888 plane). */
+    @Synchronized
     fun detect(rgba: ByteBuffer, w: Int, h: Int, rowStride: Int, rotation: Int, conf: Float = 0.3f, topK: Int = 100): DetectResult {
         val f = nativeDetect(rgba, w, h, rowStride, rotation, conf, topK)
         if (f.size < 3) return DetectResult(emptyList(), 0f, false)

@@ -6,4 +6,4 @@ dependencyResolutionManagement {
     repositories { google(); mavenCentral() }
 }
 rootProject.name = "SDViz"
-include(":app")
+include(":perception", ":app", ":godot-plugin")

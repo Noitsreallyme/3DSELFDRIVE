@@ -1,12 +1,12 @@
 // Host-side check that the app's C++ preprocessing + decoder match Python.
-//   g++ -O2 -std=c++17 -I<ncnn>/src -I<ncnn>/build/src ../app/src/main/cpp/sdnet.cpp main.cpp <ncnn>/build/src/libncnn.a -fopenmp -lpthread
+//   g++ -O2 -std=c++17 -I<ncnn>/src -I<ncnn>/build/src ../perception/src/main/cpp/sdnet.cpp main.cpp <ncnn>/build/src/libncnn.a -fopenmp -lpthread
 //   ./a.out model.param model.bin frame.rgba W H rotation imgsz nc
 #include <cstdio>
 #include <cstdlib>
 #include <fstream>
 #include <vector>
 
-#include "../app/src/main/cpp/sdnet.h"
+#include "../perception/src/main/cpp/sdnet.h"
 
 int main(int argc, char** argv) {
     if (argc < 9) { std::fprintf(stderr, "usage\n"); return 1; }

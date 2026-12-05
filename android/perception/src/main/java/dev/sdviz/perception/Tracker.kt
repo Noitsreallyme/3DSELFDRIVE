@@ -1,4 +1,4 @@
-package dev.sdviz.app
+package dev.sdviz.perception
 
 /**
  * Our tracker: constant-velocity boxes + greedy IoU matching, ByteTrack-style

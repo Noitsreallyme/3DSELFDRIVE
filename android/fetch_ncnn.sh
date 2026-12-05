@@ -3,7 +3,7 @@
 # Same release (20261020) as the int8 tools in runpod/setup.sh, so the model format matches.
 set -euo pipefail
 V=20261020
-D="$(dirname "$0")/app/src/main/cpp"
+D="$(dirname "$0")/perception/src/main/cpp"
 cd "$D"
 [ -d "ncnn-$V-android-vulkan" ] && { echo "already there"; exit 0; }
 curl -fL -o ncnn.zip "https://github.com/Tencent/ncnn/releases/download/$V/ncnn-$V-android-vulkan.zip"

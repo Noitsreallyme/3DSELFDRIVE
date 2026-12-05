@@ -1,7 +1,7 @@
 cmake_minimum_required(VERSION 3.22)
 project(sdviz)
 
-# Run ../../../../fetch_ncnn.sh first.
+# Run android/fetch_ncnn.sh first.
 set(ncnn_DIR ${CMAKE_SOURCE_DIR}/ncnn-20261020-android-vulkan/${ANDROID_ABI}/lib/cmake/ncnn)
 find_package(ncnn REQUIRED)
 

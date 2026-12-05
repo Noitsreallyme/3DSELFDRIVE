@@ -23,7 +23,7 @@ JNIEXPORT void JNI_OnUnload(JavaVM*, void*) {
     ncnn::destroy_gpu_instance();
 }
 
-JNIEXPORT jboolean JNICALL Java_dev_sdviz_app_Detector_nativeLoad(JNIEnv* env, jobject, jobject assets, jstring param,
+JNIEXPORT jboolean JNICALL Java_dev_sdviz_perception_Detector_nativeLoad(JNIEnv* env, jobject, jobject assets, jstring param,
                                                                    jstring bin, jint imgsz, jint stride, jint nc,
                                                                    jboolean gpu, jint threads) {
     AAssetManager* mgr = AAssetManager_fromJava(env, assets);
@@ -39,7 +39,7 @@ JNIEXPORT jboolean JNICALL Java_dev_sdviz_app_Detector_nativeLoad(JNIEnv* env, j
 }
 
 // Returns a flat float array: [inferMs, gpu, n, (x1,y1,x2,y2,score,cls) * n]
-JNIEXPORT jfloatArray JNICALL Java_dev_sdviz_app_Detector_nativeDetect(JNIEnv* env, jobject, jobject rgbaBuffer,
+JNIEXPORT jfloatArray JNICALL Java_dev_sdviz_perception_Detector_nativeDetect(JNIEnv* env, jobject, jobject rgbaBuffer,
                                                                          jint w, jint h, jint rowStride,
                                                                          jint rotation, jfloat conf, jint topK) {
     std::lock_guard<std::mutex> l(g_lock);
