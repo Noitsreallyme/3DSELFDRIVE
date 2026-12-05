@@ -6,7 +6,8 @@ extends RefCounted
 const HEADER_V1 := 8
 const STRIDE_V1 := 9
 const HEADER_V2 := 12
-const HEADER := 14  # must match SceneState.HEADER / STRIDE in android/perception/.../Perception.kt
+const HEADER_V3 := 14
+const HEADER := 30  # must match SceneState.HEADER / STRIDE in android/perception/.../Perception.kt
 const STRIDE := 23
 const PRED_N := 6   # predicted points per object, at 0.5, 1.0 ... 3.0 s
 
@@ -23,20 +24,27 @@ var pred_fde: float = NAN
 ## camera health: 0 ok, 1 degraded, 2 offline; reason code (see camera_alert.gd / CameraHealth.kt)
 var cam_state := 0
 var cam_reason := 0
+## our own predicted path (x, z ego frame at 0.5..3 s), learned from how you drive; empty = unknown
+var ego_path := PackedVector2Array()
+var learned_km := 0.0
+var ego_err := NAN          ## learned path error (m), scored before training on it
+var ego_err_physics := NAN  ## same for physics alone (keep speed and turn rate)
+var recording := false
 ## Array of Dictionary: {id:int, cls:String, pos:Vector3 (ego frame), score:float,
 ##   pred: PackedVector2Array of (x, z) ego frame at 0.5..3 s (empty = no prediction yet)}
 var objects: Array = []
 
 
-## From the Android plugin: SceneState.pack() layout (version 3; 2 lacks the last two header fields)
-## header: [3, time_s, infer_ms, gpu, fps, pitch, roll, n, speed, pred_ade, pred_fde, pred_n, cam_state, cam_reason]
+## From the Android plugin: SceneState.pack() layout (version 4; older versions have shorter headers)
+## header: [4, time_s, infer_ms, gpu, fps, pitch, roll, n, speed, pred_ade, pred_fde, pred_n, cam_state, cam_reason,
+##          6 x (ego_x, ego_z), learned_km, ego_err, ego_err_physics, recording]
 ## then n x (id, cls, x, y, z, length, width, height, score, vx, vz, 6 x (px, pz))
 static func from_packed(a: PackedFloat32Array, names: PackedStringArray) -> PerceptionFrame:
 	if a.size() < HEADER_V1:
 		return null
 	var v2 := int(a[0]) >= 2
 	var ver := int(a[0])
-	var header := HEADER if ver >= 3 else (HEADER_V2 if v2 else HEADER_V1)
+	var header := HEADER if ver >= 4 else (HEADER_V3 if ver == 3 else (HEADER_V2 if v2 else HEADER_V1))
 	var stride := STRIDE if v2 else STRIDE_V1
 	var s := PerceptionFrame.new()
 	s.time_s = a[1]
@@ -49,9 +57,17 @@ static func from_packed(a: PackedFloat32Array, names: PackedStringArray) -> Perc
 		s.speed_mps = a[8]
 		s.pred_ade = a[9]
 		s.pred_fde = a[10]
-	if ver >= 3 and a.size() >= HEADER:
+	if ver >= 3 and a.size() >= HEADER_V3:
 		s.cam_state = int(a[12])
 		s.cam_reason = int(a[13])
+	if ver >= 4 and a.size() >= HEADER:
+		if not is_nan(a[14]):
+			for k in 6:
+				s.ego_path.append(Vector2(a[14 + 2 * k], a[15 + 2 * k]))
+		s.learned_km = a[26]
+		s.ego_err = a[27]
+		s.ego_err_physics = a[28]
+		s.recording = a[29] > 0.5
 	var n := int(a[7])
 	for i in n:
 		var b := header + i * stride
@@ -84,6 +100,12 @@ static func from_dict(d: Dictionary) -> PerceptionFrame:
 	s.pred_fde = float(d.get("fde", NAN))
 	s.cam_state = int(d.get("cam", 0))
 	s.cam_reason = int(d.get("cam_reason", 0))
+	for q in d.get("ego", []):
+		s.ego_path.append(Vector2(float(q[0]), float(q[1])))
+	s.learned_km = float(d.get("learn_km", 0.0))
+	s.ego_err = float(d.get("ego_err", NAN))
+	s.ego_err_physics = float(d.get("ego_err_phys", NAN))
+	s.recording = bool(d.get("rec", false))
 	for o in d.get("objs", []):
 		var pred := PackedVector2Array()
 		for q in o.get("pred", []):

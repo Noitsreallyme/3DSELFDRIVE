@@ -99,6 +99,13 @@ func set_status(t: String) -> void:
 
 func set_perf(fps_render: float, s: PerceptionFrame) -> void:
 	_perf.text = "%d fps · net %.0f ms %s · pitch %.1f°" % [roundi(fps_render), s.infer_ms, "GPU" if s.gpu else "CPU", s.pitch_deg]
+	if s.learned_km > 0.0:
+		# self-learning: how far it has learned from, and how much better than physics it predicts our path
+		_perf.text += "\nlearning your driving · %.1f km" % s.learned_km
+		if not is_nan(s.ego_err) and not is_nan(s.ego_err_physics) and s.ego_err_physics > 0.0:
+			_perf.text += " · path error %.1f m (%+d%% vs physics)" % [s.ego_err, roundi((s.ego_err / s.ego_err_physics - 1.0) * 100.0)]
+		if s.recording:
+			_perf.text += " · ● recording"
 	if not is_nan(s.pred_ade):
 		# how far off our motion predictions were from where things actually went (this session)
 		_perf.text += "\nprediction error · avg %.1f m · at 3 s %.1f m" % [s.pred_ade, s.pred_fde]

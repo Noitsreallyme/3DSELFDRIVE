@@ -214,7 +214,20 @@ func _steer_ribbon(delta: float) -> void:
 			length = minf(length, fwd - 4.0 + ribbon.start_z)         # stop well short of people
 		elif a.cls in ["tl_red", "tl_yellow"] and absf(a.target.x) < 8.0:
 			length = minf(length, fwd - 10.0 + ribbon.start_z)  # stop line ~10 m before a mast-arm light
-	ribbon.steer(maxf(length, 2.0), 0.0, delta)
+	# our own predicted path (learned from how you drive): its bend, and how far we'll get in 3 s
+	var curv := 0.0
+	var ep: PackedVector2Array = _last_state.ego_path if _last_state else PackedVector2Array()
+	if ep.size() >= 6:
+		var far := ep[5]
+		if far.y > 5.0:
+			curv = clampf(2.0 * far.x / (far.x * far.x + far.y * far.y), -0.08, 0.08)
+		var travel := 0.0
+		var prev := Vector2.ZERO
+		for q in ep:
+			travel += q.distance_to(prev)
+			prev = q
+		length = minf(length, clampf(travel + 6.0, 6.0, 60.0))
+	ribbon.steer(maxf(length, 2.0), curv, delta)
 
 
 ## Frames stop arriving (camera stalled, app lost the camera) or the plugin reported an error:

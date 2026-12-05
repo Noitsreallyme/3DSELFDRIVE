@@ -19,6 +19,8 @@ import android.os.SystemClock
 class Odometry(private val ctx: Context) : LocationListener {
     private val lm = ctx.getSystemService(Context.LOCATION_SERVICE) as LocationManager
     @Volatile private var gpsSpeed = -1f
+    /** last GPS fix (for the drive log): lat, lon, bearing deg (NaN unknown), horizontal accuracy m */
+    @Volatile var fix: DoubleArray? = null; private set
     @Volatile private var gpsAtMs = 0L
     private var visSpeed = -1f
     private var visAtMs = 0L
@@ -36,6 +38,8 @@ class Odometry(private val ctx: Context) : LocationListener {
 
     override fun onLocationChanged(l: Location) {
         if (l.hasSpeed()) { gpsSpeed = l.speed; gpsAtMs = SystemClock.elapsedRealtime() }
+        fix = doubleArrayOf(l.latitude, l.longitude, if (l.hasBearing()) l.bearing.toDouble() else Double.NaN,
+            if (l.hasAccuracy()) l.accuracy.toDouble() else Double.NaN)
     }
 
     /** Feed the static objects of a frame: (track id, raw distance z). */

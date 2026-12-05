@@ -20,7 +20,6 @@ import androidx.camera.lifecycle.ProcessCameraProvider
 import androidx.core.content.ContextCompat
 import androidx.lifecycle.LifecycleOwner
 import java.io.File
-import java.io.FileWriter
 import java.util.concurrent.Executors
 
 /** One placed object in the ego frame (meters; x right, y up, z forward). */
@@ -49,20 +48,30 @@ data class SceneState(
     val predAde: Float = Float.NaN, val predFde: Float = Float.NaN, val predN: Int = 0,
     /** camera health (CameraHealth): 0 ok, 1 degraded, 2 offline; reason code; raw measures */
     val camState: Int = 0, val camReason: Int = 0, val luma: Float = 0f, val sharpness: Float = 0f,
+    /** our own predicted path (EgoLearner): x,z ego frame at 0.5..3 s; null = unknown (no speed) */
+    val egoPath: FloatArray? = null,
+    /** self-learning progress: km learned, path error of the learned model and of physics alone (m) */
+    val learnedKm: Float = 0f, val egoErr: Float = Float.NaN, val egoErrPhysics: Float = Float.NaN,
+    val recording: Boolean = false,
+    /** GPS fix for the drive log: lat, lon, bearing, accuracy */
+    val fix: DoubleArray? = null,
 ) {
     /**
-     * Flat packing for the Godot bridge (one PackedFloat32Array per frame), version 3:
-     * header (14): [3, timeMs/1000, inferMs, gpu, fps, pitchDeg, rollDeg, n, speed, predAde, predFde, predN,
-     *               camState, camReason]
+     * Flat packing for the Godot bridge (one PackedFloat32Array per frame), version 4:
+     * header (30): [4, timeMs/1000, inferMs, gpu, fps, pitchDeg, rollDeg, n, speed, predAde, predFde, predN,
+     *               camState, camReason, 6 x (egoX, egoZ) (NaN = unknown), learnedKm, egoErr, egoErrPhysics,
+     *               recording]
      * then n x 23: id, cls, x, y, z, length, width, height, score, vx, vz, 6 x (px, pz)  (NaN = no prediction)
      * Must match godot/scripts/perception_frame.gd.
      */
     fun pack(): FloatArray {
         val out = FloatArray(HEADER + objects.size * STRIDE)
-        out[0] = 3f; out[1] = (timeMs % 10_000_000L) / 1000f; out[2] = inferMs; out[3] = if (gpu) 1f else 0f
+        out[0] = 4f; out[1] = (timeMs % 10_000_000L) / 1000f; out[2] = inferMs; out[3] = if (gpu) 1f else 0f
         out[4] = fps; out[5] = pitchDeg; out[6] = rollDeg; out[7] = objects.size.toFloat()
         out[8] = speedMps; out[9] = predAde; out[10] = predFde; out[11] = predN.toFloat()
         out[12] = camState.toFloat(); out[13] = camReason.toFloat()
+        for (k in 0 until 12) out[14 + k] = egoPath?.getOrNull(k) ?: Float.NaN
+        out[26] = learnedKm; out[27] = egoErr; out[28] = egoErrPhysics; out[29] = if (recording) 1f else 0f
         objects.forEachIndexed { i, o ->
             val b = HEADER + i * STRIDE
             out[b] = o.id.toFloat(); out[b + 1] = o.cls.toFloat()
@@ -75,7 +84,7 @@ data class SceneState(
         return out
     }
 
-    companion object { const val HEADER = 14; const val STRIDE = 23 }
+    companion object { const val HEADER = 30; const val STRIDE = 23 }
 }
 
 /**
@@ -110,7 +119,11 @@ class Perception(
     private val smooth = HashMap<Int, FloatArray>() // per-track 3D smoothing
     private var lastNs = 0L
     private var fps = 0f
-    private var recorder: FileWriter? = null
+    /** Learns how you drive (our own path), continuously; saved in app storage. */
+    private val ego = EgoLearner(File(ctx.filesDir, "ego_learner.txt"))
+    /** Drives are recorded automatically while moving (+ small snapshots, capped); see DriveRecorder. */
+    val recorder = DriveRecorder(File(ctx.getExternalFilesDir(null), "drives").apply { mkdirs() })
+    var autoRecord = true
 
     // CPU/GPU auto-pick state
     private var benchPhase = 0 // 0 = measuring first backend, 1 = measuring second, 2 = decided
@@ -155,17 +168,13 @@ class Perception(
         horizon.stop()
         odometry.stop()
         stopRecording()
+        exec.execute { ego.flush() }
     }
 
-    /** Log every SceneState as JSON lines (replay in Godot on a computer; future training metadata). */
-    fun startRecording(): File {
-        val dir = File(ctx.getExternalFilesDir(null), "drives").apply { mkdirs() }
-        val f = File(dir, "drive_${System.currentTimeMillis()}.jsonl")
-        recorder = FileWriter(f)
-        return f
-    }
+    /** Manual recording (the REC button). Automatic recording runs anyway while driving. */
+    fun startRecording(): File = recorder.start(isManual = true)
 
-    fun stopRecording() { recorder?.close(); recorder = null }
+    fun stopRecording() = recorder.stop()
 
     private fun onFrame(image: ImageProxy) {
         try {
@@ -193,6 +202,10 @@ class Perception(
                 .map { (t, p) -> Pair(t.id, p[2]) })
             val speed = odometry.speed
             val yaw = if (horizon.hasGyro) horizon.yawRad else 0.0
+            val egoOut = if (speed >= 0f) ego.step(tSec, yaw, speed, placed.map { (t, p) -> EgoLearner.Obs(t.id, names[t.cls], p[0], p[2]) })
+                else null
+            if (autoRecord) recorder.auto(tSec, speed)
+            recorder.frame(tSec, System.currentTimeMillis(), plane.buffer, image.width, image.height, plane.rowStride, rot)
             val preds = if (predictOthers)
                 motion.step(tSec, yaw, speed, placed.map { (t, p) -> MotionPredictor.Obs(t.id, names[t.cls], p[0], p[2]) })
             else emptyMap()
@@ -214,8 +227,10 @@ class Perception(
                 yaw, speed,
                 if (predictOthers) motion.ade() else Float.NaN, if (predictOthers) motion.fde() else Float.NaN,
                 if (predictOthers) motion.scored() else 0,
-                health.state, health.reason, health.luma, health.sharpness)
-            recorder?.let { w -> w.write(toJson(state)); w.write("\n") }
+                health.state, health.reason, health.luma, health.sharpness,
+                egoOut?.path, (ego.metersLearned / 1000).toFloat(), ego.errLearned.toFloat(), ego.errPhysics.toFloat(),
+                recorder.recording, odometry.fix)
+            if (recorder.recording) recorder.line(toJson(state))
             listener(state)
         } finally {
             image.close()
@@ -248,6 +263,15 @@ class Perception(
         if (!s.predAde.isNaN()) append(",\"ade\":").append(s.predAde).append(",\"fde\":").append(s.predFde)
         append(",\"cam\":").append(s.camState).append(",\"cam_reason\":").append(s.camReason)
         append(",\"lum\":").append(s.luma).append(",\"sharp\":").append(s.sharpness)
+        s.fix?.let { f ->
+            append(",\"gps\":[").append(f[0]).append(',').append(f[1]).append(',')
+            append(if (f[2].isNaN()) "null" else f[2].toString()).append(',').append(if (f[3].isNaN()) "null" else f[3].toString()).append(']')
+        }
+        s.egoPath?.let { p ->
+            append(",\"ego\":[")
+            for (k in 0 until p.size / 2) { if (k > 0) append(','); append('[').append(p[2 * k]).append(',').append(p[2 * k + 1]).append(']') }
+            append(']')
+        }
         append(",\"objs\":[")
         s.objects.forEachIndexed { i, o ->
             if (i > 0) append(',')

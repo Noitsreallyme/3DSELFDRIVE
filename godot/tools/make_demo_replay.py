@@ -99,9 +99,18 @@ def main():
             cam, cam_reason = 1, 2      # degraded: view blurred
         elif 50 <= t < 53:
             cam, cam_reason, objs = 2, 6, []   # offline: no camera frames
+        # our own path for the next 3 s, as the self-learning model would predict it once it has
+        # learned this driver (here: the actual future of the scripted drive, straight road)
+        ego, d_acc = [], 0.0
+        for k in range(1, 46):
+            d_acc += speed_profile(t + k * dt) * dt
+            if k in (8, 15, 23, 30, 38, 45):
+                ego.append([0.0, round(d_acc, 2)])
         lines.append(json.dumps({"t": int(t * 1000), "ms": round(random.uniform(28, 41), 1),
                                  "pitch": round(4.5 + random.gauss(0, 0.1), 2), "roll": 0.0,
-                                 "speed": round(v, 2), "cam": cam, "cam_reason": cam_reason, "objs": objs}))
+                                 "speed": round(v, 2), "cam": cam, "cam_reason": cam_reason, "ego": ego,
+                                 "learn_km": round(41.3 + ego_s / 1000, 2), "ego_err": 1.1, "ego_err_phys": 1.8,
+                                 "rec": True, "objs": objs}))
         t += dt
     OUT.parent.mkdir(parents=True, exist_ok=True)
     OUT.write_text("\n".join(lines) + "\n")

@@ -99,7 +99,25 @@ chase camera, blue path ribbon that stops behind a lead car or before a red ligh
 heads with live lamp states, alert toasts ("Red light ahead"). Ego speed is estimated from how fast
 stationary objects (lights, signs, cones) approach. Lanes are a fixed 3-lane layout until the lane model exists.
 
-## Motion prediction: where everything is going vs where it actually went (predict/, Motion.kt)
+## Self-learning: it learns how you drive (EgoLearner.kt, DriveRecorder.kt)
+Mount the phone behind the windshield and drive; there is nothing to set up.
+- **Every moment of driving is a lesson.** Each frame the phone predicts our own path for the next
+  3 s (the blue ribbon). Three seconds later it knows where we really went (GPS speed + gyro), so it
+  trains a small network of ours on that, in the background, continuously, and keeps it between drives.
+- **What it learns:** physics alone keeps speed and turn rate; the network learns your corrections
+  from context: the car ahead (distance, closing speed), red / yellow / green lights, stop signs,
+  people in the path, your speed and recent turning. How early you brake, how you pull away, how
+  you take curves.
+- **Honest score:** each prediction is scored before it is trained on. The 3D view shows
+  "learning your driving · 41.3 km · path error 1.1 m (-39% vs physics)".
+- **Drives are recorded automatically** while moving (GPS fix, speed, yaw, detections, predicted
+  path) with small camera snapshots at 2/s (640 px), capped at 5 GB (oldest deleted first), all on
+  the phone, for training a stronger, camera-based path model on the pod later.
+- Predicting other cars' motion is for a later version: off in the phone build, not drawn.
+Test on a desktop: `python predict/ego_sim.py --out /tmp/ego && KOTLIN_LIB=... bash android/hosttest/ego/run.sh /tmp/ego/*.jsonl`
+(on 30 simulated drives of one consistent driver it ends ~40% better than physics alone).
+
+## Other road users' motion prediction (later version; off in the phone build) (predict/, Motion.kt)
 Every tracked car, truck, bus, bike, motorcycle and person gets a predicted path for the next
 0.5 to 3 s, live on the phone. Every prediction is stored and, when its time comes, checked against
 where the object was actually measured. The app shows the running error in the HUD
