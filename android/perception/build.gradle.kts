@@ -8,7 +8,7 @@ plugins {
 android {
     namespace = "dev.sdviz.perception"
     compileSdk = 35
-    ndkVersion = "27.2.12479018"
+    ndkVersion = "29.0.14206865"  // r28+: the ncnn 20261020 prebuilt (glslang) needs it; same as Godot 4.7
     defaultConfig {
         minSdk = 26
         ndk { abiFilters += listOf("arm64-v8a") }

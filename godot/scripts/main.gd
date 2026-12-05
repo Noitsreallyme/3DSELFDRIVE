@@ -185,7 +185,8 @@ func _alerts(s: PerceptionFrame, now: float) -> void:
 
 func _process(delta: float) -> void:
 	var now := Time.get_ticks_msec() / 1000.0
-	var v := maxf(_speed, 0.0)
+	var paused := source.paused and not source.live
+	var v := 0.0 if paused else maxf(_speed, 0.0)
 	var dz := v * delta
 	road.scroll(dz)
 	for w in _ego_wheels:
@@ -193,6 +194,8 @@ func _process(delta: float) -> void:
 
 	for id in _actors.keys():
 		var a: Actor = _actors[id]
+		if paused:
+			a.last_seen = now  # frozen replay: nothing times out
 		if not a.tick(delta, now, dz):
 			a.queue_free()
 			_actors.erase(id)
