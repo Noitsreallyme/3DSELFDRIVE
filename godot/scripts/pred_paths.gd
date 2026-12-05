@@ -28,9 +28,8 @@ func _ready() -> void:
 	_mat.vertex_color_use_as_albedo = true
 	_mat.cull_mode = BaseMaterial3D.CULL_DISABLED
 	_mat.render_priority = 2
-	# always on top and never fogged: tall bodies (bus, box truck) would otherwise hide the band
-	# from the high chase camera, and fog turned the far part mid-grey
-	_mat.no_depth_test = true
+	# never fogged (fog turned the far part mid-grey). Depth test stays on so vehicles occlude
+	# the band properly; it starts at the front bumper, so the visible part is ahead of the body.
 	_mat.disable_fog = true
 	cast_shadow = GeometryInstance3D.SHADOW_CASTING_SETTING_OFF
 
