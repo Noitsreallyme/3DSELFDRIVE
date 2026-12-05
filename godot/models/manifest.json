@@ -1,0 +1,388 @@
+{
+  "EgoCar": {
+    "file": "models/EgoCar.glb",
+    "nodes": [
+      "EgoCar",
+      "EgoCar_Body",
+      "EgoCar_Wheel_FL",
+      "EgoCar_Wheel_FR",
+      "EgoCar_Wheel_RL",
+      "EgoCar_Wheel_RR"
+    ],
+    "materials": [
+      "Amber",
+      "Glass",
+      "HeadLight",
+      "Paint_Ego",
+      "Rim",
+      "TailLight",
+      "Tire",
+      "Trim"
+    ],
+    "triangles": 2057,
+    "size_xyz_m_gltf": [
+      2.18,
+      1.593,
+      4.895
+    ],
+    "bytes": 98664
+  },
+  "Sedan": {
+    "file": "models/Sedan.glb",
+    "nodes": [
+      "Sedan",
+      "Sedan_Body",
+      "Sedan_Wheel_FL",
+      "Sedan_Wheel_FR",
+      "Sedan_Wheel_RL",
+      "Sedan_Wheel_RR"
+    ],
+    "materials": [
+      "Amber",
+      "Glass",
+      "HeadLight",
+      "Paint",
+      "Rim",
+      "TailLight",
+      "Tire",
+      "Trim"
+    ],
+    "triangles": 2100,
+    "size_xyz_m_gltf": [
+      2.1,
+      1.475,
+      4.735
+    ],
+    "bytes": 100628
+  },
+  "SUV": {
+    "file": "models/SUV.glb",
+    "nodes": [
+      "SUV",
+      "SUV_Body",
+      "SUV_Wheel_FL",
+      "SUV_Wheel_FR",
+      "SUV_Wheel_RL",
+      "SUV_Wheel_RR"
+    ],
+    "materials": [
+      "Amber",
+      "Glass",
+      "HeadLight",
+      "Paint",
+      "Rim",
+      "TailLight",
+      "Tire",
+      "Trim"
+    ],
+    "triangles": 2170,
+    "size_xyz_m_gltf": [
+      2.28,
+      1.905,
+      4.995
+    ],
+    "bytes": 102708
+  },
+  "Pickup": {
+    "file": "models/Pickup.glb",
+    "nodes": [
+      "Pickup",
+      "Pickup_Body",
+      "Pickup_Wheel_FL",
+      "Pickup_Wheel_FR",
+      "Pickup_Wheel_RL",
+      "Pickup_Wheel_RR"
+    ],
+    "materials": [
+      "Amber",
+      "Glass",
+      "HeadLight",
+      "Paint",
+      "Rim",
+      "TailLight",
+      "Tire",
+      "Trim"
+    ],
+    "triangles": 2051,
+    "size_xyz_m_gltf": [
+      2.36,
+      1.995,
+      5.8
+    ],
+    "bytes": 96368
+  },
+  "BoxTruck": {
+    "file": "models/BoxTruck.glb",
+    "nodes": [
+      "BoxTruck",
+      "BoxTruck_Body",
+      "BoxTruck_Wheel_FL",
+      "BoxTruck_Wheel_FR",
+      "BoxTruck_Wheel_RL",
+      "BoxTruck_Wheel_RR"
+    ],
+    "materials": [
+      "Amber",
+      "Glass",
+      "HeadLight",
+      "Paint",
+      "Rim",
+      "TailLight",
+      "Tire",
+      "Trim"
+    ],
+    "triangles": 1966,
+    "size_xyz_m_gltf": [
+      2.56,
+      3.2,
+      6.76
+    ],
+    "bytes": 93092
+  },
+  "Bus": {
+    "file": "models/Bus.glb",
+    "nodes": [
+      "Bus",
+      "Bus_Body",
+      "Bus_Wheel_FL",
+      "Bus_Wheel_FR",
+      "Bus_Wheel_RL",
+      "Bus_Wheel_RR"
+    ],
+    "materials": [
+      "Amber",
+      "Glass",
+      "HeadLight",
+      "Paint",
+      "Rim",
+      "TailLight",
+      "Tire",
+      "Trim"
+    ],
+    "triangles": 2252,
+    "size_xyz_m_gltf": [
+      2.78,
+      3.16,
+      12.12
+    ],
+    "bytes": 105104
+  },
+  "TrafficLight": {
+    "file": "models/TrafficLight.glb",
+    "nodes": [
+      "TrafficLight",
+      "TrafficLight_Head",
+      "TrafficLight_Head_Housing",
+      "TrafficLight_Head_Lamp_Green",
+      "TrafficLight_Head_Lamp_Red",
+      "TrafficLight_Head_Lamp_Yellow",
+      "TrafficLight_Pole"
+    ],
+    "materials": [
+      "Housing",
+      "Lamp_Green",
+      "Lamp_Red",
+      "Lamp_Yellow",
+      "Metal",
+      "Reflective"
+    ],
+    "triangles": 864,
+    "size_xyz_m_gltf": [
+      5.02,
+      6.05,
+      0.55
+    ],
+    "bytes": 45752
+  },
+  "TrafficLightHead": {
+    "file": "models/TrafficLightHead.glb",
+    "nodes": [
+      "TrafficLightHead",
+      "TrafficLightHead_Housing",
+      "TrafficLightHead_Lamp_Green",
+      "TrafficLightHead_Lamp_Red",
+      "TrafficLightHead_Lamp_Yellow"
+    ],
+    "materials": [
+      "Housing",
+      "Lamp_Green",
+      "Lamp_Red",
+      "Lamp_Yellow",
+      "Reflective"
+    ],
+    "triangles": 664,
+    "size_xyz_m_gltf": [
+      0.62,
+      1.3,
+      0.46
+    ],
+    "bytes": 34948
+  },
+  "StopSign": {
+    "file": "models/StopSign.glb",
+    "nodes": [
+      "StopSign",
+      "StopSign_Plate",
+      "StopSign_Text"
+    ],
+    "materials": [
+      "Metal",
+      "Sign_Red",
+      "Sign_White"
+    ],
+    "triangles": 150,
+    "size_xyz_m_gltf": [
+      0.75,
+      2.55,
+      0.081
+    ],
+    "bytes": 10344
+  },
+  "Cone": {
+    "file": "models/Cone.glb",
+    "nodes": [
+      "Cone",
+      "Cone_Mesh"
+    ],
+    "materials": [
+      "Cone_Orange",
+      "Reflective"
+    ],
+    "triangles": 218,
+    "size_xyz_m_gltf": [
+      0.38,
+      0.7,
+      0.38
+    ],
+    "bytes": 13628
+  },
+  "Lane_Dash_White": {
+    "file": "models/Lane_Dash_White.glb",
+    "nodes": [
+      "Lane_Dash_White"
+    ],
+    "materials": [
+      "Marking_White"
+    ],
+    "triangles": 2,
+    "size_xyz_m_gltf": [
+      0.15,
+      0.0,
+      3.0
+    ],
+    "bytes": 1320
+  },
+  "Lane_Solid_White": {
+    "file": "models/Lane_Solid_White.glb",
+    "nodes": [
+      "Lane_Solid_White"
+    ],
+    "materials": [
+      "Marking_White"
+    ],
+    "triangles": 2,
+    "size_xyz_m_gltf": [
+      0.15,
+      0.0,
+      1.0
+    ],
+    "bytes": 1312
+  },
+  "Lane_Solid_Yellow": {
+    "file": "models/Lane_Solid_Yellow.glb",
+    "nodes": [
+      "Lane_Solid_Yellow"
+    ],
+    "materials": [
+      "Marking_Yellow"
+    ],
+    "triangles": 2,
+    "size_xyz_m_gltf": [
+      0.15,
+      0.0,
+      1.0
+    ],
+    "bytes": 1316
+  },
+  "Lane_DoubleYellow": {
+    "file": "models/Lane_DoubleYellow.glb",
+    "nodes": [
+      "Lane_DoubleYellow"
+    ],
+    "materials": [
+      "Marking_Yellow"
+    ],
+    "triangles": 4,
+    "size_xyz_m_gltf": [
+      0.34,
+      0.0,
+      1.0
+    ],
+    "bytes": 1428
+  },
+  "StopLine": {
+    "file": "models/StopLine.glb",
+    "nodes": [
+      "StopLine"
+    ],
+    "materials": [
+      "Marking_White"
+    ],
+    "triangles": 2,
+    "size_xyz_m_gltf": [
+      3.6,
+      0.0,
+      0.45
+    ],
+    "bytes": 1316
+  },
+  "Crosswalk_Bar": {
+    "file": "models/Crosswalk_Bar.glb",
+    "nodes": [
+      "Crosswalk_Bar"
+    ],
+    "materials": [
+      "Marking_White"
+    ],
+    "triangles": 2,
+    "size_xyz_m_gltf": [
+      0.5,
+      0.0,
+      3.0
+    ],
+    "bytes": 1296
+  },
+  "RoadEdge_Curb": {
+    "file": "models/RoadEdge_Curb.glb",
+    "nodes": [
+      "RoadEdge_Curb"
+    ],
+    "materials": [
+      "Concrete",
+      "Grass"
+    ],
+    "triangles": 22,
+    "size_xyz_m_gltf": [
+      1.3,
+      0.16,
+      1.0
+    ],
+    "bytes": 2964
+  },
+  "Road_Lane": {
+    "file": "models/Road_Lane.glb",
+    "nodes": [
+      "Road_Lane"
+    ],
+    "materials": [
+      "Asphalt"
+    ],
+    "triangles": 2,
+    "size_xyz_m_gltf": [
+      3.7,
+      0.0,
+      1.0
+    ],
+    "bytes": 1268
+  }
+}

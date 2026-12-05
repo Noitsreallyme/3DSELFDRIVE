@@ -27,8 +27,6 @@ android {
     }
     kotlinOptions { jvmTarget = "17" }
     androidResources { noCompress += listOf("bin", "param") }
-    // Model files are shared with the Godot app: android/models/ (see README)
-    sourceSets["main"].assets.srcDirs("src/main/assets", "../models")
 }
 
 dependencies {

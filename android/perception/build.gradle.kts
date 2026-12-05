@@ -22,6 +22,9 @@ android {
     }
     kotlinOptions { jvmTarget = "17" }
     androidResources { noCompress += listOf("bin", "param") }
+    // The trained model (sdnet-int8.ncnn.param/.bin + sdnet.json) lives in android/models/
+    // and is packaged into this library, so both the debug app and the Godot app get it.
+    sourceSets["main"].assets.srcDirs("../models")
 }
 
 dependencies {

@@ -1,17 +1,25 @@
 # 3DSELFDRIVE (SDViz): an on-device self-driving visualizer, built from scratch
 
-One phone: camera → **our** detector (SDNet, random init, trained on RunPod) → **our** tracker → display.
-No pretrained weights, no third-party model code, no game engine. Open plumbing only:
-PyTorch (training), ffmpeg, NCNN (on-phone inference runtime), Android SDK / CameraX.
+One phone: camera → **our** detector (SDNet, random init, trained on RunPod) → **our** tracker →
+**our** 3D lift → Godot 4 renders the scene (like Rivian renders its driver display in a game engine).
+No pretrained weights, no third-party model code. Open plumbing only: PyTorch (training), ffmpeg,
+NCNN (on-phone inference runtime), Android SDK / CameraX, Godot 4 (MIT), Blender (assets).
+Target phone: Samsung Galaxy A16 (budget tier), scales up to faster phones.
 
 ```
 data/      phase 1: frames from rides, pre-labels, public-dataset converters, train/val builder
 train/     phase 2: SDNet model, dataset+augmentation, loss/decoder, training loop
 export/    phase 2: ONNX + NCNN export, INT8 quantization, accuracy check
 runpod/    pod setup, BDD100K download, one-shot pipeline
-android/   phase 3: 2D proof app (Kotlin + C++), plus a host test for the C++ decoder
+android/   perception/    camera → SDNet (C++/NCNN) → tracker → 3D lift → SceneState (shared library)
+           app/           phases 3-4 debug app: live boxes + distances + bird's-eye view + drive recording
+           godot-plugin/  exposes perception to Godot (Engine.get_singleton("SDVizPerception"))
+           models/        put the trained model here (sdnet-int8.ncnn.param/.bin, sdnet.json)
+           hosttest/      host check that the C++ decoder matches Python
+godot/     phase 5: the 3D view (light road, dark ego car, blue path, chase cam) + desktop replay
+blender/   the asset build scripts and .blend (models are exported to godot/models/)
 configs/   classes.yaml (the 12 classes, ids are baked into the model)
-docs/      visual target for the 3D renderer (phase 5)
+docs/      visual target for the 3D renderer
 ```
 
 ## Classes
@@ -45,13 +53,33 @@ bash runpod/pipeline.sh                                # convert → train from 
 From scratch needs a long run: plan **~12–16 h on a 3090/4090-class pod** for stage A (120 epochs over ~70k frames).
 `EPOCHS_A=40 bash runpod/pipeline.sh` gives a usable first model in ~4–5 h.
 
-### 3. Phone app (Android Studio on your computer)
+### 3. Debug app: verify the model and distances (Android Studio)
 ```bash
 cd android && ./fetch_ncnn.sh
-cp ../deploy/sdnet-int8.ncnn.param ../deploy/sdnet-int8.ncnn.bin ../deploy/sdnet.json app/src/main/assets/
+cp ../deploy/sdnet-int8.ncnn.param ../deploy/sdnet-int8.ncnn.bin ../deploy/sdnet.json models/
 ```
-Open `android/` in Android Studio → Run. Landscape, phone on a mount, passenger operates.
-The HUD shows fps, net time (ms) and CPU/GPU: that's the phase 2 on-phone benchmark.
+Open `android/` in Android Studio → run the `app` configuration. Landscape, phone on a mount, passenger operates.
+- HUD: fps, net time (ms), CPU/GPU (auto-picked by measuring both), pitch/roll from the gravity sensor.
+- Bottom-right: bird's-eye view with 10 m rings. **Park at known distances and compare** (phase 4 check).
+- Calibration lives in the app's `files/calibration.json`: camera height (tape measure!), pitch offset,
+  lateral offset. Defaults come from the phone's lens specs.
+- "Record" writes `drives/drive_*.jsonl` (all 3D objects per frame). Copy one to `godot/replays/`
+  to replay a real drive on your computer.
+
+### 4. The 3D view (Godot 4.7)
+On your computer: open `godot/` in Godot 4.7 and press Play. Without a phone it replays
+`replays/demo.jsonl` (regenerate with `python3 godot/tools/make_demo_replay.py`).
+
+On the phone:
+1. `bash godot/tools/copy_plugin.sh` (builds the perception plugin AARs, with the model inside).
+2. In Godot: Project → Install Android Build Template; Project → Export → add Android,
+   enable **Use Gradle Build**, permission **Camera**, architecture **arm64-v8a**.
+3. Export / one-click deploy to the phone.
+
+Scene: pale road from the Blender kit with scrolling dashes, dark ego car with spinning wheels,
+chase camera, blue path ribbon that stops behind a lead car or before a red light, traffic-light
+heads with live lamp states, alert toasts ("Red light ahead"). Ego speed is estimated from how fast
+stationary objects (lights, signs, cones) approach. Lanes are a fixed 3-lane layout until the lane model exists.
 
 ## What's verified (in a Linux sandbox, CPU only)
 - Frame extraction + dedupe, HSV traffic-light pre-label, dataset build split by video.
@@ -60,7 +88,10 @@ The HUD shows fps, net time (ms) and CPU/GPU: that's the phase 2 on-phone benchm
   KL calibration broke the model completely, so the script uses ACIQ.
 - The app's C++ preprocessing + decoder match Python box-for-box, including 90° rotated frames (android/hosttest).
 - Kotlin tracker: keeps IDs through a missed frame, ignores a one-frame traffic-light color glitch.
-- Not yet compiled: the full Android app (the sandbox can't reach Google's Android SDK servers).
+- 3D lift: projected synthetic boxes back to 3D within ~1% (level) and ~3% (6° pitch + 4° roll).
+- Kotlin perception core and Godot plugin compile (against Android/Godot 4.7.2 jars); GDScript parses.
+- Not yet compiled/run: the CameraX parts and full APKs (the sandbox can't reach Google's Android SDK
+  servers), and the Godot scene has not been opened in the editor yet.
 
 ## Safety
 Passenger/demo tool only. The driver never touches the screen. Mount must not block the view (Fla. Stat. §316.2004).
