@@ -21,7 +21,7 @@ find $L/bdd_train -name '*.json' > $L/train.txt
 find $L/bdd_val -name '*.json' > $L/val.txt
 echo "lanes: train $(wc -l < $L/train.txt), val $(wc -l < $L/val.txt)"
 
-python train/train_lanes.py --list-dir $L --epochs $EPOCHS --batch $BATCH --workers 12 --out runs/lanes
+python train/train_lanes.py --list-dir $L --epochs $EPOCHS --batch $BATCH --out runs/lanes
 
 CAL=$W/own; [ -d $CAL ] || CAL=$W/bdd100k/images/100k/val
 python export/export_lanes.py runs/lanes/best.pt --out deploy_lanes --calib-src $CAL --calib-n 200

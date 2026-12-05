@@ -26,7 +26,10 @@ import yaml
 from torch.utils.data import DataLoader
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "data"))
+from common import usable_cpus  # noqa: E402
 from dataset import DriveDataset  # noqa: E402
+from gpu_aug import GpuAssembler, collate  # noqa: E402
 from loss_decode import average_precision, decode, sdnet_loss  # noqa: E402
 from model import SDNet  # noqa: E402
 
@@ -50,12 +53,41 @@ class EMA:
                 v.copy_(msd[k])
 
 
+def preflight(ds, name: str, n: int = 400) -> None:
+    """Fail fast if the labels can't be found (e.g. a list that points at the raw images)."""
+    from common import label_path_for
+    import random as _r
+
+    files = ds.files if len(ds.files) <= n else _r.Random(0).sample(ds.files, n)
+    found = boxes = 0
+    for f in files:
+        p = label_path_for(f)
+        if p.exists():
+            found += 1
+            boxes += sum(1 for l in p.read_text().splitlines() if l.strip())
+    print(f"{name}: {found}/{len(files)} sampled images have labels, {boxes} boxes")
+    if boxes == 0:
+        ex = label_path_for(files[0]) if files else "?"
+        raise SystemExit(f"ERROR: no labels found for the {name} list (e.g. looked for {ex}). "
+                         "Rebuild the dataset with data/build_dataset.py.")
+
+
+def to_device(batch, dev, asm):
+    """CPU path: (images, targets). GPU path: (meta, targets) -> images assembled on the GPU."""
+    x, t = batch
+    t = {k: v.to(dev, non_blocking=True) for k, v in t.items()}
+    x = asm(x) if asm is not None else x.to(dev, non_blocking=True)
+    return x, t
+
+
 @torch.no_grad()
-def evaluate(model, loader, device, nc) -> tuple[float, np.ndarray]:
+def evaluate(model, loader, device, nc, asm=None) -> tuple[float, np.ndarray]:
     model.eval()
     dets, gts = [], []
-    for x, t in loader:
-        hm, wh, off = model(x.to(device, non_blocking=True))
+    for batch in loader:
+        x, t = to_device(batch, device, asm)
+        t = {k: v.cpu() for k, v in t.items()}
+        hm, wh, off = model(x)
         out = decode(torch.sigmoid(hm.float()), wh.float(), torch.sigmoid(off.float()), stride=model.stride)
         dets += out
         for g, n in zip(t["gt"].numpy(), t["ngt"].numpy()):
@@ -77,7 +109,9 @@ def main() -> int:
     ap.add_argument("--warmup", type=int, default=3, help="warmup epochs")
     ap.add_argument("--mosaic", type=float, default=0.5)
     ap.add_argument("--no-mosaic-last", type=int, default=10, help="turn mosaic off for the final N epochs")
-    ap.add_argument("--workers", type=int, default=8)
+    ap.add_argument("--workers", type=int, default=0, help="default: CPUs allowed by the container quota - 1")
+    ap.add_argument("--data-device", choices=["auto", "gpu", "cpu"], default="auto",
+                    help="gpu: JPEG decode + augmentation on the GPU (workers only read bytes)")
     ap.add_argument("--device", default="cuda" if torch.cuda.is_available() else "cpu")
     ap.add_argument("--init", type=Path, default=None, help="our own earlier checkpoint to start from")
     ap.add_argument("--eval-every", type=int, default=5)
@@ -91,11 +125,21 @@ def main() -> int:
     dev = torch.device(args.device)
     torch.backends.cudnn.benchmark = True
 
-    train_ds = DriveDataset(root / cfg["train"], args.imgsz, nc, train=True, mosaic=args.mosaic)
-    val_ds = DriveDataset(root / cfg["val"], args.imgsz, nc, train=False)
-    tl = DataLoader(train_ds, args.batch, shuffle=True, num_workers=args.workers, pin_memory=True,
-                    drop_last=len(train_ds) > args.batch, persistent_workers=args.workers > 0)
-    vl = DataLoader(val_ds, args.batch, shuffle=False, num_workers=args.workers, pin_memory=True)
+    gpu_data = args.data_device == "gpu" or (args.data_device == "auto" and dev.type == "cuda")
+    cpus = usable_cpus()
+    workers = args.workers or max(2, cpus - 1)
+    torch.set_num_threads(max(1, min(4, cpus)))
+    print(f"usable CPUs {cpus}, loader workers {workers}, data on {'GPU' if gpu_data else 'CPU'}")
+    train_ds = DriveDataset(root / cfg["train"], args.imgsz, nc, train=True, mosaic=args.mosaic, gpu=gpu_data)
+    val_ds = DriveDataset(root / cfg["val"], args.imgsz, nc, train=False, gpu=gpu_data)
+    asm = GpuAssembler(args.imgsz, args.imgsz, dev) if gpu_data else None
+    kw = dict(num_workers=workers, pin_memory=True, collate_fn=collate if gpu_data else None,
+              persistent_workers=workers > 0, prefetch_factor=4 if workers > 0 else None)
+    tl = DataLoader(train_ds, args.batch, shuffle=True, drop_last=len(train_ds) > args.batch, **kw)
+    vl = DataLoader(val_ds, args.batch, shuffle=False, **kw)
+
+    preflight(train_ds, "train")
+    preflight(val_ds, "val")
 
     model = SDNet(nc, width=args.width).to(dev)
     if args.init:
@@ -132,13 +176,12 @@ def main() -> int:
             train_ds.mosaic = 0.0
         model.train()
         t0, run = time.time(), {}
-        for it, (x, t) in enumerate(tl):
+        for it, batch in enumerate(tl):
             if args.max_iters and it >= args.max_iters:
                 break
             for g in opt.param_groups:
                 g["lr"] = lr_at(step)
-            x = x.to(dev, non_blocking=True)
-            t = {k: v.to(dev, non_blocking=True) for k, v in t.items()}
+            x, t = to_device(batch, dev, asm)
             with torch.autocast(dev.type, dtype=torch.float16, enabled=use_amp):
                 out = model(x)
             loss, parts = sdnet_loss(out, t)
@@ -152,14 +195,18 @@ def main() -> int:
             step += 1
             for k, v in parts.items():
                 run[k] = run.get(k, 0) + v
+            run["pos"] = run.get("pos", 0) + t["mask"].sum()  # tensor: no per-step GPU sync
         n = max(1, it + 1 if not args.max_iters else min(it + 1, args.max_iters))
+        if float(run.get("pos", 0)) == 0:
+            raise SystemExit("ERROR: an entire epoch had zero object centers; labels are not reaching the loss.")
+        run.pop("pos", None)
         msg = " ".join(f"{k}={v / n:.3f}" for k, v in run.items())
         print(f"epoch {epoch + 1}/{args.epochs} {msg} lr={lr_at(step):.2e} {time.time() - t0:.0f}s", flush=True)
 
         ck = {"model": ema.m.state_dict(), "meta": meta, "epoch": epoch + 1}
         torch.save(ck, args.out / "last.pt")
         if (epoch + 1) % args.eval_every == 0 or epoch + 1 == args.epochs:
-            m50, aps = evaluate(ema.m, vl, dev, nc)
+            m50, aps = evaluate(ema.m, vl, dev, nc, asm)
             per = " ".join(f"{names[i]}={a:.2f}" for i, a in enumerate(aps) if not np.isnan(a))
             print(f"  val mAP@0.5={m50:.4f}  {per}", flush=True)
             if m50 > best:

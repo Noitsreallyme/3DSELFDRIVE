@@ -18,6 +18,9 @@ from torch.utils.data import Dataset
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "data"))
 from common import label_path_for  # noqa: E402
+from gpu_aug import read_bytes  # noqa: E402
+
+cv2.setNumThreads(1)  # dataloader workers: avoid 80 OpenCV threads fighting over a small CPU quota
 
 FILL = 114
 # Classes whose meaning flips under horizontal mirroring: none in our set
@@ -67,12 +70,13 @@ def draw_gaussian(hm: np.ndarray, cx: int, cy: int, r: int) -> None:
 
 class DriveDataset(Dataset):
     def __init__(self, list_file: Path, imgsz: int, nc: int, train: bool, stride: int = 4,
-                 max_objs: int = 128, mosaic: float = 0.5, min_box_px: float = 2.0):
+                 max_objs: int = 128, mosaic: float = 0.5, min_box_px: float = 2.0, gpu: bool = False):
         root = Path(list_file).parent
         self.files = [Path(l) if Path(l).is_absolute() else root / l
                       for l in Path(list_file).read_text().split() if l]
         self.imgsz, self.nc, self.train, self.stride = imgsz, nc, train, stride
         self.max_objs, self.mosaic, self.min_box_px = max_objs, mosaic, min_box_px
+        self.gpu = gpu  # True: return JPEG bytes + affine params; gpu_aug.GpuAssembler builds pixels on the GPU
 
     def __len__(self):
         return len(self.files)
@@ -148,6 +152,88 @@ class DriveDataset(Dataset):
             img = cv2.GaussianBlur(img, (k, k), 0)  # motion/focus blur
         return img
 
+    # ---------- GPU path: same geometry, but only bytes + matrices leave the worker ----------
+    def _load_meta(self, i: int):
+        """-> jpeg bytes, w, h, boxes (N,5) [cls, x1, y1, x2, y2] px (same as _load, no decode)."""
+        try:
+            b, w, h = read_bytes(self.files[i])
+        except (OSError, ValueError):
+            return None
+        lab = read_labels(self.files[i])
+        boxes = np.zeros((len(lab), 5), np.float32)
+        if len(lab):
+            boxes[:, 0] = lab[:, 0]
+            boxes[:, 1] = (lab[:, 1] - lab[:, 3] / 2) * w
+            boxes[:, 2] = (lab[:, 2] - lab[:, 4] / 2) * h
+            boxes[:, 3] = (lab[:, 1] + lab[:, 3] / 2) * w
+            boxes[:, 4] = (lab[:, 2] + lab[:, 4] / 2) * h
+        return b, w, h, boxes
+
+    @staticmethod
+    def _move(boxes, s, tx, ty):
+        b = boxes.copy()
+        b[:, [1, 3]] = b[:, [1, 3]] * s + tx
+        b[:, [2, 4]] = b[:, [2, 4]] * s + ty
+        return b
+
+    def _gpu_sample(self, i):
+        S = self.imgsz
+        parts = []
+        if self.train and random.random() < self.mosaic:
+            idx = [i] + [random.randrange(len(self)) for _ in range(3)]
+            xc, yc = int(random.uniform(0.3, 0.7) * S), int(random.uniform(0.3, 0.7) * S)
+            quads = [(0, 0, xc, yc), (xc, 0, S, yc), (0, yc, xc, S), (xc, yc, S, S)]
+            all_b = []
+            for k, (x1, y1, x2, y2) in zip(idx, quads):
+                m = self._load_meta(k)
+                if m is None:
+                    continue
+                b, w, h, bx = m
+                s = S / max(w, h) * random.uniform(0.5, 1.0)
+                ox = x1 - random.uniform(0, max(0, w * s - (x2 - x1)))
+                oy = y1 - random.uniform(0, max(0, h * s - (y2 - y1)))
+                parts.append((b, [[s, 0, ox], [0, s, oy]], (x1, y1, x2, y2)))
+                bx = self._move(bx, s, ox, oy)
+                bx[:, [1, 3]] = bx[:, [1, 3]].clip(x1, x2)
+                bx[:, [2, 4]] = bx[:, [2, 4]].clip(y1, y2)
+                all_b.append(bx)
+            boxes = np.concatenate(all_b) if all_b else np.zeros((0, 5), np.float32)
+        else:
+            m = self._load_meta(i)
+            if m is None:
+                boxes = np.zeros((0, 5), np.float32)
+            else:
+                b, w, h, bx = m
+                s = S / max(w, h)
+                tx = ty = 0.0
+                if self.train:
+                    s *= random.uniform(0.6, 1.5)
+                    tx = random.uniform(min(0, S - w * s), max(0, S - w * s))
+                    ty = random.uniform(min(0, S - h * s), max(0, S - h * s))
+                parts.append((b, [[s, 0, tx], [0, s, ty]], (0, 0, S, S)))
+                boxes = self._move(bx, s, tx, ty)
+        flip = False
+        photo = [1.0, 1.0, 0.0]
+        if self.train:
+            photo = [random.uniform(0.6, 1.4), random.uniform(0.7, 1.3), 1.0 if random.random() < 0.3 else 0.0]
+            if random.random() < 0.5:
+                flip = True
+                x1 = S - boxes[:, 3]
+                boxes[:, 3] = S - boxes[:, 1]
+                boxes[:, 1] = x1
+        return parts, photo, flip, self._finish_targets(boxes)
+
+    def _finish_targets(self, boxes):
+        if len(boxes):
+            boxes[:, 1:] = boxes[:, 1:].clip(0, self.imgsz - 1e-3)
+            keep = ((boxes[:, 3] - boxes[:, 1]) >= self.min_box_px) & ((boxes[:, 4] - boxes[:, 2]) >= self.min_box_px)
+            boxes = boxes[keep]
+        hm, wh, off, ind, mask = self._targets(boxes)
+        gt = np.zeros((self.max_objs, 5), np.float32)
+        k = min(len(boxes), self.max_objs)
+        gt[:k] = boxes[:k]
+        return {"hm": hm, "wh": wh, "off": off, "ind": ind, "mask": mask, "gt": gt, "ngt": np.int64(k)}
+
     # ---------- targets ----------
     def _targets(self, boxes):
         S, st = self.imgsz, self.stride
@@ -174,6 +260,8 @@ class DriveDataset(Dataset):
         return hm, wh, off, ind, mask
 
     def __getitem__(self, i):
+        if self.gpu:
+            return self._gpu_sample(i)
         if self.train and random.random() < self.mosaic:
             img, boxes = self._mosaic(i)
         else:

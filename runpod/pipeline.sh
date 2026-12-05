@@ -17,20 +17,26 @@ BATCH=${BATCH:-64}
 if [ -d $W/lisa ] && [ ! -d $W/public/lisa ]; then python data/convert_public.py lisa --root $W/lisa --out $W/public/lisa; fi
 
 PUB="$W/public/bdd_train $W/public/bdd_val"; [ -d $W/public/lisa ] && PUB="$PUB $W/public/lisa"
+# Optional (SHRINK=1): one-time 640-px copies. JPEG decoding already runs on the GPU, so this
+# mainly saves disk reads; useful on slow network volumes.
+if [ "${SHRINK:-0}" = "1" ]; then
+  python data/shrink.py det $PUB --suffix _640
+  PUB=$(for d in $PUB; do printf "%s_640 " "$d"; done)
+fi
 python data/build_dataset.py --public $PUB --out $W/ds_public --val 0.05
 
 # 2. stage A: from scratch
 python train/train.py --data $W/ds_public/data.yaml --imgsz $IMGSZ --batch $BATCH --epochs $EPOCHS_A \
-    --workers 12 --out runs/stageA
+    --out runs/stageA
 
 # 3. stage B: your footage (skip if none labeled yet)
 if [ -d $W/own ]; then
   python data/build_dataset.py --own $W/own --public $W/public/bdd_val --public-cap 3000 --out $W/ds_own --val 0.15
   python train/train.py --data $W/ds_own/data.yaml --init runs/stageA/best.pt --imgsz $IMGSZ --batch $BATCH \
-      --epochs $EPOCHS_B --lr 5e-4 --mosaic 0.3 --warmup 1 --workers 12 --out runs/stageB
+      --epochs $EPOCHS_B --lr 5e-4 --mosaic 0.3 --warmup 1 --out runs/stageB
   BEST=runs/stageB/best.pt; CAL=$W/own; VAL=$W/ds_own/val.txt
 else
-  BEST=runs/stageA/best.pt; CAL=$W/public/bdd_val/images; VAL=$W/ds_public/val.txt
+  BEST=runs/stageA/best.pt; CAL=$W/bdd100k/images/100k/val; VAL=$W/ds_public/val.txt
 fi
 
 # 4. export + INT8 + accuracy check

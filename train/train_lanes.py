@@ -22,9 +22,12 @@ import torch.nn.functional as F
 from torch.utils.data import DataLoader
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "data"))
+from common import usable_cpus  # noqa: E402
+from gpu_aug import GpuAssembler, collate  # noqa: E402
 from lane_data import LaneDataset  # noqa: E402
 from lane_model import NUM_TYPES, LaneConfig, SDLane  # noqa: E402
-from train import EMA  # noqa: E402
+from train import EMA, to_device  # noqa: E402
 
 
 def lane_loss(loc, typ, t, cfg: LaneConfig, w_exp=0.5, w_typ=0.3):
@@ -47,13 +50,15 @@ def lane_loss(loc, typ, t, cfg: LaneConfig, w_exp=0.5, w_typ=0.3):
 
 
 @torch.no_grad()
-def evaluate(model, loader, dev, cfg: LaneConfig):
+def evaluate(model, loader, dev, cfg: LaneConfig, asm=None):
     model.eval()
     G = cfg.cells
     hit = gt_rows = pred_rows = false_rows = 0
     typ_ok = typ_n = 0
-    for x, t in loader:
-        loc, typ = model(x.to(dev))
+    for batch in loader:
+        x, t = to_device(batch, dev, asm)
+        t = {k: v.cpu() for k, v in t.items()}
+        loc, typ = model(x)
         prob = torch.softmax(loc.float(), 1).cpu()
         gt = t["loc"]
         present = prob[:, G] < 0.5                                   # [B, R, S]
@@ -88,7 +93,8 @@ def main() -> int:
     ap.add_argument("--lr", type=float, default=2e-3)
     ap.add_argument("--wd", type=float, default=5e-4)
     ap.add_argument("--warmup", type=int, default=2)
-    ap.add_argument("--workers", type=int, default=8)
+    ap.add_argument("--workers", type=int, default=0, help="default: CPUs allowed by the container quota - 1")
+    ap.add_argument("--data-device", choices=["auto", "gpu", "cpu"], default="auto")
     ap.add_argument("--device", default="cuda" if torch.cuda.is_available() else "cpu")
     ap.add_argument("--init", type=Path, default=None)
     ap.add_argument("--eval-every", type=int, default=5)
@@ -98,11 +104,18 @@ def main() -> int:
     cfg = LaneConfig(args.w, args.h, args.rows, args.cells)
     dev = torch.device(args.device)
     torch.backends.cudnn.benchmark = True
-    tr = LaneDataset(args.list_dir / "train.txt", cfg, train=True)
-    va = LaneDataset(args.list_dir / "val.txt", cfg, train=False)
-    tl = DataLoader(tr, args.batch, shuffle=True, num_workers=args.workers, pin_memory=True,
-                    drop_last=len(tr) > args.batch, persistent_workers=args.workers > 0)
-    vl = DataLoader(va, args.batch, shuffle=False, num_workers=args.workers)
+    gpu_data = args.data_device == "gpu" or (args.data_device == "auto" and dev.type == "cuda")
+    cpus = usable_cpus()
+    workers = args.workers or max(2, cpus - 1)
+    torch.set_num_threads(max(1, min(4, cpus)))
+    print(f"usable CPUs {cpus}, loader workers {workers}, data on {'GPU' if gpu_data else 'CPU'}")
+    tr = LaneDataset(args.list_dir / "train.txt", cfg, train=True, gpu=gpu_data)
+    va = LaneDataset(args.list_dir / "val.txt", cfg, train=False, gpu=gpu_data)
+    asm = GpuAssembler(cfg.w, cfg.h, dev) if gpu_data else None
+    kw = dict(num_workers=workers, pin_memory=True, collate_fn=collate if gpu_data else None,
+              persistent_workers=workers > 0, prefetch_factor=4 if workers > 0 else None)
+    tl = DataLoader(tr, args.batch, shuffle=True, drop_last=len(tr) > args.batch, **kw)
+    vl = DataLoader(va, args.batch, shuffle=False, **kw)
 
     model = SDLane(cfg, args.width).to(dev)
     if args.init:
@@ -131,13 +144,12 @@ def main() -> int:
     for ep in range(args.epochs):
         model.train()
         t0, run, n = time.time(), {}, 0
-        for it, (x, t) in enumerate(tl):
+        for it, batch in enumerate(tl):
             if args.max_iters and it >= args.max_iters:
                 break
             for g in opt.param_groups:
                 g["lr"] = lr_at(step)
-            x = x.to(dev, non_blocking=True)
-            t = {k: v.to(dev, non_blocking=True) for k, v in t.items()}
+            x, t = to_device(batch, dev, asm)
             with torch.autocast(dev.type, dtype=torch.float16, enabled=amp):
                 loc, typ = model(x)
             loss, parts = lane_loss(loc, typ, t, cfg)
@@ -152,12 +164,15 @@ def main() -> int:
             n += 1
             for k, v in parts.items():
                 run[k] = run.get(k, 0) + v
+            run["_pos"] = run.get("_pos", 0) + (t["loc"] < cfg.cells).sum()
+        if float(run.pop("_pos", 0)) == 0:
+            raise SystemExit("ERROR: an entire epoch had no lane points; check the lane JSONs / image paths.")
         print(f"epoch {ep + 1}/{args.epochs} " + " ".join(f"{k}={v / max(n, 1):.3f}" for k, v in run.items())
               + f" {time.time() - t0:.0f}s", flush=True)
         ck = {"model": ema.m.state_dict(), "meta": meta, "epoch": ep + 1}
         torch.save(ck, args.out / "last.pt")
         if (ep + 1) % args.eval_every == 0 or ep + 1 == args.epochs:
-            acc, fr, ta = evaluate(ema.m, vl, dev, cfg)
+            acc, fr, ta = evaluate(ema.m, vl, dev, cfg, asm)
             print(f"  val row-acc={acc:.4f} false-rows={fr:.4f} type-acc={ta:.4f}", flush=True)
             score = acc - fr
             if score > best:

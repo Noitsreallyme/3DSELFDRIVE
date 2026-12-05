@@ -13,6 +13,7 @@ Writes dataset/{train,val}.txt, dataset/data.yaml and a class histogram.
 from __future__ import annotations
 
 import argparse
+import os
 import random
 import re
 import sys
@@ -22,7 +23,7 @@ from pathlib import Path
 import yaml
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from common import list_images, load_classes  # noqa: E402
+from common import label_path_for, list_images, load_classes  # noqa: E402
 
 _FRAME_SUFFIX = re.compile(r"_\d{6}$")
 
@@ -88,24 +89,35 @@ def main() -> int:
     rng.shuffle(train)
 
     args.out.mkdir(parents=True, exist_ok=True)
-    (args.out / "train.txt").write_text("".join(f"{p.resolve()}\n" for p in train))
-    (args.out / "val.txt").write_text("".join(f"{p.resolve()}\n" for p in val))
+    # Absolute but NOT symlink-resolved: convert_public.py symlinks images/x.jpg -> the original
+    # dataset file, and the label is found next to the *link* (../labels/x.txt). Resolving the
+    # link would point into the raw dataset folder where no label exists (silent zero-box training).
+    ab = lambda p: os.path.abspath(p)  # noqa: E731
+    (args.out / "train.txt").write_text("".join(f"{ab(p)}\n" for p in train))
+    (args.out / "val.txt").write_text("".join(f"{ab(p)}\n" for p in val))
     (args.out / "data.yaml").write_text(yaml.safe_dump({
         "path": str(args.out.resolve()), "train": "train.txt", "val": "val.txt",
         "nc": len(names), "names": [names[i] for i in sorted(names)],
     }, sort_keys=False))
 
+    # Histogram through the exact path the trainer will use, so a broken lookup shows up here.
     hist: Counter = Counter()
-    for img in set(train) | set(val):
-        lbl = img.parent.parent / "labels" / f"{img.stem}.txt"
-        if not lbl.exists():
-            lbl = img.with_suffix(".txt")
+    missing = 0
+    for img in set(Path(ab(p)) for p in set(train) | set(val)):
+        lbl = label_path_for(img)
         if lbl.exists():
             hist.update(int(l.split()[0]) for l in lbl.read_text().splitlines() if l.strip())
+        else:
+            missing += 1
     print(f"train={len(train)} val={len(val)} own_videos={len(videos)} (val videos={n_val_vid})")
     for i in sorted(names):
         flag = "  <-- low, label more" if hist[i] < 300 else ""
         print(f"  {names[i]:<11} {hist[i]:>7}{flag}")
+    if missing:
+        print(f"warning: {missing} images have no label file the trainer can find", file=sys.stderr)
+    if sum(hist.values()) == 0:
+        print("ERROR: zero boxes reachable from the image list; refusing to write a useless dataset", file=sys.stderr)
+        return 2
     return 0
 
 
