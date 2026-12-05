@@ -1,7 +1,8 @@
 class_name PredPaths
 extends MeshInstance3D
-## Where each car / person / bike is predicted to go in the next 3 s: a thin line on the road
-## from the object along its predicted path, fading out with time. Drawn every render frame
+## Where each car / person / bike is predicted to go in the next 1.5 s: a wide dark band on the
+## road from its front bumper along the predicted path (perception predicts 3 s; the rest is
+## used for scoring and the ego path, but drawn it ends up too far out to read). Drawn every render frame
 ## from the actors' current (smoothed) positions, so it glides with them.
 
 const COLORS := {
@@ -9,8 +10,12 @@ const COLORS := {
 	"person": Color(0.93, 0.45, 0.2),     # orange: people get attention
 	"two_wheeler": Color(0.93, 0.45, 0.2),
 }
-const WIDTH := 0.5
-const MIN_LEN := 1.5   # don't draw for things that aren't moving
+const WIDTH := 1.0
+const MIN_LEN := 1.0   # don't draw for things that aren't moving (beyond the bumper)
+const SHOW_POINTS := 3 # 0.5, 1.0, 1.5 s: longer paths end up far out at a grazing angle
+const ALPHA := 0.85
+# half length of each model, so the path starts at its front bumper, not under it
+const HALF_LEN := {"car": 2.3, "truck": 3.2, "bus": 6.0, "motorcycle": 1.1, "bicycle": 0.9, "person": 0.35}
 
 var _mesh := ImmediateMesh.new()
 var _mat := StandardMaterial3D.new()
@@ -41,16 +46,22 @@ func draw(actors: Array) -> void:
 		var act: Actor = a
 		if act.pred_rel.size() < 2 or act.scale.x < 0.5:
 			continue
-		var last := act.pred_rel[act.pred_rel.size() - 1]
-		if Vector2(last.x, last.z).length() < MIN_LEN:
+		var n_show := mini(act.pred_rel.size(), SHOW_POINTS)
+		var last := act.pred_rel[n_show - 1]
+		var dir := Vector3(last.x, 0.0, last.z)
+		var half: float = HALF_LEN.get(act.cls, 1.0)
+		if dir.length() < half + MIN_LEN:
 			continue
+		dir = dir.normalized()
 		if not began:
 			_mesh.surface_begin(Mesh.PRIMITIVE_TRIANGLES, _mat)
 			began = true
 		var col: Color = COLORS[group(act.cls)]
-		var pts := PackedVector3Array([act.position])
-		for q in act.pred_rel:
-			pts.append(act.position + q)
+		var pts := PackedVector3Array([act.position + dir * half])
+		for k in n_show:
+			var q := act.pred_rel[k]
+			if Vector3(q.x, 0.0, q.z).dot(dir) > half:
+				pts.append(act.position + q)
 		var n := pts.size()
 		for i in n - 1:
 			var p0 := pts[i]
@@ -60,11 +71,10 @@ func draw(actors: Array) -> void:
 			if d.length() < 0.01:
 				continue
 			var side := Vector3(-d.z, 0.0, d.x).normalized() * WIDTH * 0.5
-			var a0 := 0.95 * (1.0 - 0.6 * float(i) / (n - 1))
-			var a1 := 0.95 * (1.0 - 0.6 * float(i + 1) / (n - 1))
-			var c0 := Color(col, a0)
-			var c1 := Color(col, a1)
-			var y := Vector3(0, 0.03, 0)
+			# solid, only the last segment fades out
+			var c0 := Color(col, ALPHA)
+			var c1 := Color(col, ALPHA if i < n - 2 else 0.25)
+			var y := Vector3(0, 0.05, 0)
 			var v := [p0 - side + y, p0 + side + y, p1 + side + y, p1 - side + y]
 			for idx in [0, 1, 2, 0, 2, 3]:
 				_mesh.surface_set_color(c0 if idx < 2 else c1)

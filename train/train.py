@@ -129,15 +129,16 @@ class Profiler:
 def setup_gpu(dev, frac: float):
     """Cap this process's share of VRAM so two trainings can share one GPU (train_all.sh)."""
     if dev.type == "cuda" and frac > 0:
-        torch.cuda.set_per_process_memory_fraction(frac, dev)
-        print(f"GPU memory cap: {frac:.0%} of {torch.cuda.get_device_properties(dev).total_memory / 2**30:.0f} GB")
+        idx = dev.index if dev.index is not None else torch.cuda.current_device()  # needs an explicit index
+        torch.cuda.set_per_process_memory_fraction(frac, idx)
+        print(f"GPU memory cap: {frac:.0%} of {torch.cuda.get_device_properties(idx).total_memory / 2**30:.0f} GB")
 
 
 def pick_decode(mode: str, gpu_data: bool, workers: int) -> bool:
     """True = loader workers decode JPEGs (scales with cores); False = nvJPEG in this process."""
     if not gpu_data:
         return False
-    return mode == "workers" or (mode == "auto" and workers >= 3)
+    return mode == "workers" or (mode == "auto" and workers >= 2)
 
 
 def to_device(batch, dev, asm):
@@ -183,7 +184,7 @@ def main() -> int:
                     help="gpu: augmentation on the GPU (workers read or decode JPEGs, see --decode)")
     ap.add_argument("--decode", choices=["auto", "workers", "gpu"], default="auto",
                     help="who decodes JPEGs with --data-device gpu: loader workers (reduced-size libjpeg, scales "
-                         "with cores) or nvJPEG in the main process (one CPU thread). auto = workers if >= 3")
+                         "with cores) or nvJPEG in the main process (one CPU thread). auto = workers if >= 2")
     ap.add_argument("--gpu-mem", type=float, default=0.0, help="cap this process at this fraction of VRAM (0 = no cap)")
     ap.add_argument("--device", default="cuda" if torch.cuda.is_available() else "cpu")
     ap.add_argument("--init", type=Path, default=None, help="our own earlier checkpoint to start from")
