@@ -13,7 +13,7 @@ const COLORS := {
 const WIDTH := 1.0
 const MIN_LEN := 1.0   # don't draw for things that aren't moving (beyond the bumper)
 const SHOW_POINTS := 3 # 0.5, 1.0, 1.5 s: longer paths end up far out at a grazing angle
-const ALPHA := 0.85
+const ALPHA := 1.0
 # half length of each model, so the path starts at its front bumper, not under it
 const HALF_LEN := {"car": 2.3, "truck": 3.2, "bus": 6.0, "motorcycle": 1.1, "bicycle": 0.9, "person": 0.35}
 
@@ -27,7 +27,11 @@ func _ready() -> void:
 	_mat.transparency = BaseMaterial3D.TRANSPARENCY_ALPHA
 	_mat.vertex_color_use_as_albedo = true
 	_mat.cull_mode = BaseMaterial3D.CULL_DISABLED
-	_mat.render_priority = 1
+	_mat.render_priority = 2
+	# always on top and never fogged: tall bodies (bus, box truck) would otherwise hide the band
+	# from the high chase camera, and fog turned the far part mid-grey
+	_mat.no_depth_test = true
+	_mat.disable_fog = true
 	cast_shadow = GeometryInstance3D.SHADOW_CASTING_SETTING_OFF
 
 
@@ -73,8 +77,8 @@ func draw(actors: Array) -> void:
 			var side := Vector3(-d.z, 0.0, d.x).normalized() * WIDTH * 0.5
 			# solid, only the last segment fades out
 			var c0 := Color(col, ALPHA)
-			var c1 := Color(col, ALPHA if i < n - 2 else 0.25)
-			var y := Vector3(0, 0.05, 0)
+			var c1 := Color(col, ALPHA if i < n - 2 else 0.35)
+			var y := Vector3(0, 0.08, 0)
 			var v := [p0 - side + y, p0 + side + y, p1 + side + y, p1 - side + y]
 			for idx in [0, 1, 2, 0, 2, 3]:
 				_mesh.surface_set_color(c0 if idx < 2 else c1)
