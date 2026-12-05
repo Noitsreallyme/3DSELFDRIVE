@@ -47,7 +47,7 @@ Export from CVAT as "YOLO 1.1" and unzip to `/workspace/data/own/`.
 ```bash
 cd /workspace/sdviz
 bash runpod/setup.sh                                   # deps + NCNN int8 tools (pinned to the app's NCNN release)
-bash runpod/get_bdd100k.sh /workspace/data/bdd100k     # official ETH mirror, no login, ~6 GB
+bash runpod/get_bdd100k.sh /workspace/data/bdd100k     # ETH mirror, else Berkeley (md5-checked), ~6 GB
 bash runpod/pipeline.sh                                # convert → train from scratch → fine-tune → export → INT8 → check
 ```
 From scratch needs a long run: plan **~12–16 h on a 3090/4090-class pod** for stage A (120 epochs over ~70k frames).
