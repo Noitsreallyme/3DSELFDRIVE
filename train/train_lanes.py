@@ -26,10 +26,10 @@ from torch.utils.data import DataLoader
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "data"))
 from common import usable_cpus  # noqa: E402
-from gpu_aug import GpuAssembler, collate  # noqa: E402
+from gpu_aug import GpuAssembler, make_collate  # noqa: E402
 from lane_data import LaneDataset  # noqa: E402
 from lane_model import NUM_TYPES, LaneConfig, SDLane  # noqa: E402
-from train import EMA, maybe_compile, to_device  # noqa: E402
+from train import EMA, Profiler, maybe_compile, pick_decode, setup_gpu, to_device  # noqa: E402
 
 
 def lane_loss(loc, typ, cross, t, cfg: LaneConfig, w_exp=0.5, w_typ=0.3, w_cross=0.3):
@@ -108,6 +108,8 @@ def main() -> int:
     ap.add_argument("--warmup", type=int, default=2)
     ap.add_argument("--workers", type=int, default=0, help="default: CPUs allowed by the container quota - 1")
     ap.add_argument("--data-device", choices=["auto", "gpu", "cpu"], default="auto")
+    ap.add_argument("--decode", choices=["auto", "workers", "gpu"], default="auto", help="see train.py")
+    ap.add_argument("--gpu-mem", type=float, default=0.0, help="cap this process at this fraction of VRAM (0 = no cap)")
     ap.add_argument("--device", default="cuda" if torch.cuda.is_available() else "cpu")
     ap.add_argument("--init", type=Path, default=None)
     ap.add_argument("--eval-every", type=int, default=5)
@@ -121,11 +123,14 @@ def main() -> int:
     cpus = usable_cpus()
     workers = args.workers or max(2, cpus - 1)
     torch.set_num_threads(max(1, min(4, cpus)))
-    print(f"usable CPUs {cpus}, loader workers {workers}, data on {'GPU' if gpu_data else 'CPU'}")
+    wdec = pick_decode(args.decode, gpu_data, workers)
+    print(f"usable CPUs {cpus}, loader workers {workers}, data on {'GPU' if gpu_data else 'CPU'}"
+          + (f", JPEG decode in {'loader workers' if wdec else 'nvJPEG'}" if gpu_data else ""))
+    setup_gpu(dev, args.gpu_mem)
     tr = LaneDataset(args.list_dir / "train.txt", cfg, train=True, gpu=gpu_data)
     va = LaneDataset(args.list_dir / "val.txt", cfg, train=False, gpu=gpu_data)
     asm = GpuAssembler(cfg.w, cfg.h, dev) if gpu_data else None
-    kw = dict(num_workers=workers, pin_memory=True, collate_fn=collate if gpu_data else None,
+    kw = dict(num_workers=workers, pin_memory=True, collate_fn=make_collate(wdec) if gpu_data else None,
               persistent_workers=workers > 0, prefetch_factor=8 if workers > 0 else None)
     tl = DataLoader(tr, args.batch, shuffle=True, drop_last=len(tr) > args.batch, **kw)
     vl = DataLoader(va, args.batch, shuffle=False, **kw)
@@ -158,16 +163,19 @@ def main() -> int:
     (args.out / "meta.json").write_text(json.dumps(meta, indent=2))
 
     best, step = -1.0, 0
+    prof = Profiler(dev)
     for ep in range(args.epochs):
         model.train()
         t0, run, n = time.time(), {}, 0
         for it, batch in enumerate(tl):
             if args.max_iters and it >= args.max_iters:
                 break
+            prof.mark(it, "data wait")
             for g in opt.param_groups:
                 g["lr"] = lr_at(step)
             x, t = to_device(batch, dev, asm)
             x = x.contiguous(memory_format=torch.channels_last)
+            prof.mark(it, "GPU image build")
             with torch.autocast(dev.type, dtype=torch.float16, enabled=amp):
                 loc, typ, cross = fwd(x)
             loss, parts = lane_loss(loc, typ, cross, t, cfg)
@@ -183,6 +191,8 @@ def main() -> int:
             for k, v in parts.items():
                 run[k] = run.get(k, 0) + v
             run["_pos"] = run.get("_pos", 0) + (t["loc"] < cfg.cells).sum()
+            prof.mark(it, "train step")
+            prof.end_iter(it, args.batch)
         if float(run.pop("_pos", 0)) == 0:
             raise SystemExit("ERROR: an entire epoch had no lane points; check the lane JSONs / image paths.")
         print(f"epoch {ep + 1}/{args.epochs} " + " ".join(f"{k}={v / max(n, 1):.3f}" for k, v in run.items())

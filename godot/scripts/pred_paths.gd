@@ -5,11 +5,11 @@ extends MeshInstance3D
 ## from the actors' current (smoothed) positions, so it glides with them.
 
 const COLORS := {
-	"vehicle": Color(0.2, 0.24, 0.28),    # dark slate: reads on the pale road, still quieter than our blue path
+	"vehicle": Color(0.06, 0.08, 0.11),   # near-black: strong contrast on the pale road
 	"person": Color(0.93, 0.45, 0.2),     # orange: people get attention
 	"two_wheeler": Color(0.93, 0.45, 0.2),
 }
-const WIDTH := 0.4
+const WIDTH := 0.5
 const MIN_LEN := 1.5   # don't draw for things that aren't moving
 
 var _mesh := ImmediateMesh.new()
@@ -60,8 +60,8 @@ func draw(actors: Array) -> void:
 			if d.length() < 0.01:
 				continue
 			var side := Vector3(-d.z, 0.0, d.x).normalized() * WIDTH * 0.5
-			var a0 := 0.9 * (1.0 - 0.8 * float(i) / (n - 1))
-			var a1 := 0.9 * (1.0 - 0.8 * float(i + 1) / (n - 1))
+			var a0 := 0.95 * (1.0 - 0.6 * float(i) / (n - 1))
+			var a1 := 0.95 * (1.0 - 0.6 * float(i + 1) / (n - 1))
 			var c0 := Color(col, a0)
 			var c1 := Color(col, a1)
 			var y := Vector3(0, 0.03, 0)

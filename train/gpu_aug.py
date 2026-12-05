@@ -5,6 +5,13 @@ translate, mosaic, flip) and photometric jitter in batches.
 Why: pods often give a container only a few CPU cores while showing 80; decoding
 76k 1280x720 JPEGs per epoch on those cores starves the GPU.
 
+Decoding has two modes (train.py --decode):
+  workers  each loader worker decodes its parts with libjpeg's DCT-domain downscale
+           (cv2.IMREAD_REDUCED_COLOR_2/4/8, picked so the image is still >= the size it is
+           drawn at), so decoding scales with CPU cores and the GPU gets small uint8 images.
+  gpu      nvJPEG in the training process. Its Huffman stage runs on ONE CPU thread there,
+           which capped training at ~300-500 decodes/s on the 3090 pod (any batch size).
+
 Each sample is described by "parts": (jpeg bytes, 2x3 affine src->canvas pixels,
 canvas clip rect). A plain sample is one part covering the canvas; a mosaic is
 four parts, one per quadrant. Boxes/lane points are transformed with the same
@@ -12,14 +19,18 @@ matrices on the CPU (cheap), so targets match the pixels exactly.
 """
 from __future__ import annotations
 
+import functools
 import struct
 
+import cv2
 import numpy as np
 import torch
 import torch.nn.functional as F
 from torchvision.io import ImageReadMode, decode_jpeg
 
 FILL = 114.0
+MAX_PARTS = 48  # images per grid_sample call: bounds the float32 working set (VRAM)
+_REDUCED = {1: cv2.IMREAD_COLOR, 2: cv2.IMREAD_REDUCED_COLOR_2, 4: cv2.IMREAD_REDUCED_COLOR_4, 8: cv2.IMREAD_REDUCED_COLOR_8}
 
 
 def jpeg_size(b: bytes) -> tuple[int, int]:
@@ -49,11 +60,33 @@ def read_bytes(path) -> tuple[bytes, int, int]:
     return b, w, h
 
 
-def collate(batch):
-    """Keeps the variable-size parts as Python lists; stacks fixed-size targets."""
+def decode_part(b: bytes, M):
+    """Worker-side decode at the coarsest libjpeg scale that is still >= the drawn size.
+    Returns (uint8 RGB tensor [3,h,w], M adjusted to the reduced image's pixels)."""
+    sc = max(abs(M[0][0]), abs(M[1][1]), 1e-6)       # canvas px per source px
+    f = 1
+    while f < 8 and sc * f * 2 <= 1.0:
+        f *= 2
+    img = cv2.imdecode(np.frombuffer(b, np.uint8), _REDUCED[f])
+    if img is None:
+        raise ValueError("bad JPEG")
+    t = torch.from_numpy(np.ascontiguousarray(img[:, :, ::-1].transpose(2, 0, 1)))
+    # reduced pixel i covers full pixels [f*i, f*i+f): full = f * reduced (pixel-center consistent)
+    M2 = [[M[0][0] * f, M[0][1] * f, M[0][2]], [M[1][0] * f, M[1][1] * f, M[1][2]]]
+    return t, M2
+
+
+def collate(batch, decode: bool = False):
+    """Keeps the variable-size parts as Python lists; stacks fixed-size targets.
+    decode=True: parts carry decoded uint8 tensors instead of JPEG bytes (see module doc)."""
     parts, photo, flip, targets = [], [], [], {}
     for si, (sp, ph, fl, tg) in enumerate(batch):
         for b, M, rect in sp:
+            if decode:
+                try:
+                    b, M = decode_part(b, M)
+                except ValueError:
+                    continue
             parts.append((si, b, M, rect))
         photo.append(ph)
         flip.append(fl)
@@ -62,6 +95,10 @@ def collate(batch):
     targets = {k: torch.stack([torch.as_tensor(x) for x in v]) for k, v in targets.items()}
     return {"parts": parts, "photo": torch.tensor(photo, dtype=torch.float32),
             "flip": torch.tensor(flip, dtype=torch.bool), "B": len(batch)}, targets
+
+
+def make_collate(decode: bool):
+    return functools.partial(collate, decode=decode)
 
 
 class GpuAssembler:
@@ -79,14 +116,19 @@ class GpuAssembler:
         parts = meta["parts"]
         acc = torch.zeros((B, 3, self.h, self.w), device=self.dev)  # (pixel - FILL), 0 = empty
         if parts:
-            datas = [torch.frombuffer(bytearray(b), dtype=torch.uint8) for _, b, _, _ in parts]
-            imgs = decode_jpeg(datas, mode=ImageReadMode.RGB, device=self.dev)
+            if isinstance(parts[0][1], torch.Tensor):   # decoded by the loader workers
+                imgs = [p[1].to(self.dev, non_blocking=True) for p in parts]
+            else:                                       # nvJPEG here
+                datas = [torch.frombuffer(bytearray(b), dtype=torch.uint8) for _, b, _, _ in parts]
+                imgs = decode_jpeg(datas, mode=ImageReadMode.RGB, device=self.dev)
             # group parts by source size (BDD: all 1280x720) -> one batched grid_sample per group
             groups: dict = {}
             for k, img in enumerate(imgs):
                 groups.setdefault(tuple(img.shape[1:]), []).append(k)
-            for (ih, iw), ks in groups.items():
-                src = torch.stack([imgs[k] for k in ks]).float() - FILL           # [P,3,ih,iw]
+            chunks = [((ih, iw), ks[i:i + MAX_PARTS]) for (ih, iw), ks in groups.items()
+                      for i in range(0, len(ks), MAX_PARTS)]
+            for (ih, iw), ks in chunks:
+                src = torch.stack([imgs[k] for k in ks]).float().sub_(FILL)       # [P,3,ih,iw]
                 Ms = np.stack([np.vstack([np.asarray(parts[k][2], np.float64), [0, 0, 1]]) for k in ks])
                 inv = torch.as_tensor(np.linalg.inv(Ms)[:, :2], dtype=torch.float32, device=self.dev)  # [P,2,3]
                 # antialias: integer average-pool pre-shrink by the group's smallest downscale

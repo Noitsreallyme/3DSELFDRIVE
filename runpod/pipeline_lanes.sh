@@ -9,7 +9,7 @@ cd "$(dirname "$0")/.."
 W=/workspace/data
 EPOCHS=${EPOCHS:-60}
 BATCH=${BATCH:-128}
-WK=${WORKERS:+--workers $WORKERS}
+WK="${WORKERS:+--workers $WORKERS} ${GPU_MEM:+--gpu-mem $GPU_MEM}"
 L=$W/lanes
 # v2 format (6 slots incl. curbs, 7 line types, stop lines + crosswalks): new dirs so old v1 JSONs are not reused
 

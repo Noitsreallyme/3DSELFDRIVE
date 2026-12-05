@@ -10,7 +10,7 @@ EPOCHS_A=${EPOCHS_A:-120}
 EPOCHS_B=${EPOCHS_B:-40}
 IMGSZ=${IMGSZ:-320}   # Galaxy A16 tier; use 416 on a Snapdragon 7/8-class phone
 BATCH=${BATCH:-128}
-WK=${WORKERS:+--workers $WORKERS}   # loader workers (train_all.sh splits the CPUs)
+WK="${WORKERS:+--workers $WORKERS} ${GPU_MEM:+--gpu-mem $GPU_MEM}"   # loader workers (train_all.sh splits the CPUs)
 
 # 1. public data -> our class space
 [ -d $W/public/bdd_train ] || python data/convert_public.py bdd  --root $W/bdd100k --split train --out $W/public/bdd_train

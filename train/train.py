@@ -29,7 +29,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "data"))
 from common import usable_cpus  # noqa: E402
 from dataset import DriveDataset  # noqa: E402
-from gpu_aug import GpuAssembler, collate  # noqa: E402
+from gpu_aug import GpuAssembler, make_collate  # noqa: E402
 from loss_decode import average_precision, decode, sdnet_loss  # noqa: E402
 from model import SDNet  # noqa: E402
 
@@ -86,6 +86,60 @@ def maybe_compile(model, mode: str, dev):
         return model
 
 
+class Profiler:
+    """Times iterations [start, start+n) of the first epoch, split into: waiting for the loader,
+    building images on the GPU, and the train step; then prints where the time goes. Only those
+    iterations synchronize the GPU, so normal training speed is unaffected."""
+
+    def __init__(self, dev, start: int = 5, n: int = 40):
+        self.dev, self.start, self.n = dev, start, n
+        self.acc = {"data wait": 0.0, "GPU image build": 0.0, "train step": 0.0}
+        self.k = 0
+        self.t = None
+        self.done = dev.type != "cuda"
+
+    def on(self, it) -> bool:
+        return not self.done and self.start <= it < self.start + self.n
+
+    def mark(self, it, name=None):
+        if not self.on(it):
+            return
+        torch.cuda.synchronize(self.dev)
+        now = time.perf_counter()
+        if name and self.t is not None:
+            self.acc[name] += now - self.t
+        self.t = now
+
+    def end_iter(self, it, batch_size):
+        if not self.done and it + 1 == self.start:   # the clock starts at the end of the iteration before
+            torch.cuda.synchronize(self.dev)
+            self.t = time.perf_counter()
+        if self.on(it) and it == self.start + self.n - 1:
+            tot = sum(self.acc.values())
+            parts = ", ".join(f"{k} {v / self.n * 1000:.0f} ms ({v / max(tot, 1e-9):.0%})" for k, v in self.acc.items())
+            worst = max(self.acc, key=self.acc.get)
+            print(f"profile per batch of {batch_size}: {parts}; ~{batch_size * self.n / max(tot, 1e-9):.0f} img/s; "
+                  f"bottleneck: {worst}", flush=True)
+            if torch.cuda.is_available():
+                print(f"  GPU memory peak {torch.cuda.max_memory_allocated(self.dev) / 2**30:.1f} GB allocated, "
+                      f"{torch.cuda.max_memory_reserved(self.dev) / 2**30:.1f} GB reserved", flush=True)
+            self.done = True
+
+
+def setup_gpu(dev, frac: float):
+    """Cap this process's share of VRAM so two trainings can share one GPU (train_all.sh)."""
+    if dev.type == "cuda" and frac > 0:
+        torch.cuda.set_per_process_memory_fraction(frac, dev)
+        print(f"GPU memory cap: {frac:.0%} of {torch.cuda.get_device_properties(dev).total_memory / 2**30:.0f} GB")
+
+
+def pick_decode(mode: str, gpu_data: bool, workers: int) -> bool:
+    """True = loader workers decode JPEGs (scales with cores); False = nvJPEG in this process."""
+    if not gpu_data:
+        return False
+    return mode == "workers" or (mode == "auto" and workers >= 3)
+
+
 def to_device(batch, dev, asm):
     """CPU path: (images, targets). GPU path: (meta, targets) -> images assembled on the GPU."""
     x, t = batch
@@ -126,7 +180,11 @@ def main() -> int:
     ap.add_argument("--no-mosaic-last", type=int, default=10, help="turn mosaic off for the final N epochs")
     ap.add_argument("--workers", type=int, default=0, help="default: CPUs allowed by the container quota - 1")
     ap.add_argument("--data-device", choices=["auto", "gpu", "cpu"], default="auto",
-                    help="gpu: JPEG decode + augmentation on the GPU (workers only read bytes)")
+                    help="gpu: augmentation on the GPU (workers read or decode JPEGs, see --decode)")
+    ap.add_argument("--decode", choices=["auto", "workers", "gpu"], default="auto",
+                    help="who decodes JPEGs with --data-device gpu: loader workers (reduced-size libjpeg, scales "
+                         "with cores) or nvJPEG in the main process (one CPU thread). auto = workers if >= 3")
+    ap.add_argument("--gpu-mem", type=float, default=0.0, help="cap this process at this fraction of VRAM (0 = no cap)")
     ap.add_argument("--device", default="cuda" if torch.cuda.is_available() else "cpu")
     ap.add_argument("--init", type=Path, default=None, help="our own earlier checkpoint to start from")
     ap.add_argument("--eval-every", type=int, default=5)
@@ -144,11 +202,14 @@ def main() -> int:
     cpus = usable_cpus()
     workers = args.workers or max(2, cpus - 1)
     torch.set_num_threads(max(1, min(4, cpus)))
-    print(f"usable CPUs {cpus}, loader workers {workers}, data on {'GPU' if gpu_data else 'CPU'}")
+    wdec = pick_decode(args.decode, gpu_data, workers)
+    print(f"usable CPUs {cpus}, loader workers {workers}, data on {'GPU' if gpu_data else 'CPU'}"
+          + (f", JPEG decode in {'loader workers' if wdec else 'nvJPEG'}" if gpu_data else ""))
+    setup_gpu(dev, args.gpu_mem)
     train_ds = DriveDataset(root / cfg["train"], args.imgsz, nc, train=True, mosaic=args.mosaic, gpu=gpu_data)
     val_ds = DriveDataset(root / cfg["val"], args.imgsz, nc, train=False, gpu=gpu_data)
     asm = GpuAssembler(args.imgsz, args.imgsz, dev) if gpu_data else None
-    kw = dict(num_workers=workers, pin_memory=True, collate_fn=collate if gpu_data else None,
+    kw = dict(num_workers=workers, pin_memory=True, collate_fn=make_collate(wdec) if gpu_data else None,
               persistent_workers=workers > 0, prefetch_factor=8 if workers > 0 else None)
     tl = DataLoader(train_ds, args.batch, shuffle=True, drop_last=len(train_ds) > args.batch, **kw)
     vl = DataLoader(val_ds, args.batch, shuffle=False, **kw)
@@ -190,6 +251,7 @@ def main() -> int:
     (args.out / "meta.json").write_text(json.dumps(meta, indent=2))
 
     best, step = -1.0, 0
+    prof = Profiler(dev)
     for epoch in range(args.epochs):
         if epoch == args.epochs - args.no_mosaic_last:
             train_ds.mosaic = 0.0
@@ -198,10 +260,12 @@ def main() -> int:
         for it, batch in enumerate(tl):
             if args.max_iters and it >= args.max_iters:
                 break
+            prof.mark(it, "data wait")
             for g in opt.param_groups:
                 g["lr"] = lr_at(step)
             x, t = to_device(batch, dev, asm)
             x = x.contiguous(memory_format=torch.channels_last)
+            prof.mark(it, "GPU image build")
             with torch.autocast(dev.type, dtype=torch.float16, enabled=use_amp):
                 out = fwd(x)
             loss, parts = sdnet_loss(out, t)
@@ -216,6 +280,8 @@ def main() -> int:
             for k, v in parts.items():
                 run[k] = run.get(k, 0) + v
             run["pos"] = run.get("pos", 0) + t["mask"].sum()  # tensor: no per-step GPU sync
+            prof.mark(it, "train step")
+            prof.end_iter(it, args.batch)
         n = max(1, it + 1 if not args.max_iters else min(it + 1, args.max_iters))
         if float(run.get("pos", 0)) == 0:
             raise SystemExit("ERROR: an entire epoch had zero object centers; labels are not reaching the loss.")

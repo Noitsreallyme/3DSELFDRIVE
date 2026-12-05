@@ -8,7 +8,9 @@
 #   nvidia-smi                                  # GPU use
 #   bash runpod/train_all.sh stop               # stop both
 #
-# Env: BATCH_DET (128), BATCH_LANES (128), plus anything pipeline.sh / pipeline_lanes.sh read.
+# Env: BATCH_DET (96), BATCH_LANES (64), GPU_MEM_DET (0.6), GPU_MEM_LANES (0.35) = share of VRAM
+# each run may use (so one can't starve the other), plus anything pipeline.sh / pipeline_lanes.sh read.
+# The first epoch prints a "profile per batch" line: data wait vs GPU image build vs train step.
 set -euo pipefail
 cd "$(dirname "$0")/.."
 mkdir -p logs
@@ -37,8 +39,9 @@ DW=$(( CPUS * 2 / 3 )); [ $DW -lt 2 ] && DW=2
 LW=$(( CPUS - DW - 1 )); [ $LW -lt 2 ] && LW=2
 echo "CPUs $CPUS -> detector loader workers $DW, lane loader workers $LW"
 
-WORKERS=$DW BATCH=${BATCH_DET:-128} setsid nohup bash runpod/pipeline.sh       > logs/det.log 2>&1 & echo $! > logs/det.pid
-WORKERS=$LW BATCH=${BATCH_LANES:-128} setsid nohup bash runpod/pipeline_lanes.sh > logs/lanes.log 2>&1 & echo $! > logs/lanes.pid
+export PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True   # less fragmentation with two processes
+WORKERS=$DW GPU_MEM=${GPU_MEM_DET:-0.6} BATCH=${BATCH_DET:-96} setsid nohup bash runpod/pipeline.sh       > logs/det.log 2>&1 & echo $! > logs/det.pid
+WORKERS=$LW GPU_MEM=${GPU_MEM_LANES:-0.35} BATCH=${BATCH_LANES:-64} setsid nohup bash runpod/pipeline_lanes.sh > logs/lanes.log 2>&1 & echo $! > logs/lanes.pid
 sleep 2
 echo "started: detector pid $(cat logs/det.pid), lanes pid $(cat logs/lanes.pid)"
 echo "watch:   tail -f logs/det.log logs/lanes.log   |   nvidia-smi"
