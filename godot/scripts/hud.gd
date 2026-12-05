@@ -113,8 +113,23 @@ func set_perf(fps_render: float, s: PerceptionFrame) -> void:
 
 
 ## 0 ok, 1 degraded, 2 offline; reason codes in camera_alert.gd
+var _cam_override_until := 0.0
+
 func set_camera(state: int, reason: int) -> void:
+	if Time.get_ticks_msec() / 1000.0 < _cam_override_until:
+		return
 	_cam.set_state(state, reason)
+
+
+## Debug: force an alert state for `seconds` (ignores real signals meanwhile).
+func test_camera(state: int, reason: int, seconds := 6.0) -> void:
+	_cam_override_until = 0.0
+	_cam.set_state(state, reason)
+	_cam_override_until = Time.get_ticks_msec() / 1000.0 + seconds
+
+
+func set_perf_visible(on: bool) -> void:
+	_perf.visible = on
 
 
 func toast(text: String, seconds := 2.5) -> void:

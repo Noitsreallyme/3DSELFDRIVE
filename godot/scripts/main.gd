@@ -13,6 +13,7 @@ const BG := Color("dce1e3")
 
 var source: PerceptionSource
 var hud: Hud
+var debug: DebugPanel
 var road: Road
 var ribbon: PathRibbon
 var ego: Node3D
@@ -33,6 +34,8 @@ func _ready() -> void:
 	source.status_changed.connect(func(t): hud.set_status(t))
 	add_child(source)  # after connecting: its _ready() already reports status
 	hud.record_toggled.connect(_on_record)
+	debug = DebugPanel.new(source, hud)
+	add_child(debug)
 
 
 func _build_world() -> void:
@@ -103,6 +106,8 @@ static func to_godot(p: Vector3) -> Vector3:
 
 func _on_state(s: PerceptionFrame) -> void:
 	_last_state = s
+	if debug:
+		debug.on_state(s)
 	var now := Time.get_ticks_msec() / 1000.0
 	_update_speed(s, now)
 	for o in s.objects:
@@ -175,6 +180,7 @@ func _alerts(s: PerceptionFrame, now: float) -> void:
 		if key != "" and (not _alerted.has(key) or now - float(_alerted[key]) > 12.0):
 			_alerted[key] = now
 			hud.toast(key)
+			source.log_event(key)
 
 
 func _process(delta: float) -> void:

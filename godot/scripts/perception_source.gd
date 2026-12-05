@@ -18,6 +18,13 @@ var _names := PackedStringArray()
 var _last_frame := -1
 var _last_frame_at := -1.0   # seconds; for the "no camera frames" watchdog
 var camera_error := false
+var has_plugin := false
+var replay_speed := 1.0
+var paused := false
+var replay_frame_count: int:
+	get: return _frames.size()
+## event log for the debug panel: [time_s, text]
+var log_lines: Array = []
 
 # replay
 var _frames: Array = []  # Array[PerceptionFrame]
@@ -26,17 +33,43 @@ var _replay_i := 0
 
 
 func _ready() -> void:
+	status_changed.connect(func(t): log_event(t))
+	_load_replay(replay_path)   # always loaded: the demo works without a camera or a model
 	if Engine.has_singleton(PLUGIN):
+		has_plugin = true
 		_plugin = Engine.get_singleton(PLUGIN)
 		_plugin.connect("perception_error", func(msg):
 			camera_error = true
-			status_changed.emit("Perception error: %s" % msg))
+			status_changed.emit("Perception error: %s" % msg)
+			# no model / no camera: fall back to the demo drive so there is always something to see
+			if live:
+				use_live(false)
+				status_changed.emit("Demo replay (camera unavailable)"))
 		_plugin.connect("perception_started", func(): status_changed.emit("Live"))
+		use_live(true)
+	else:
+		status_changed.emit("Demo replay · %d frames" % _frames.size())
+
+
+func log_event(text: String) -> void:
+	log_lines.append([Time.get_ticks_msec() / 1000.0, text])
+	if log_lines.size() > 200:
+		log_lines.pop_front()
+
+
+## Switch between the phone camera (live) and the recorded demo drive.
+func use_live(on: bool) -> void:
+	if on and has_plugin:
 		live = true
+		camera_error = false
+		_last_frame_at = -1.0
 		_plugin.start()
 		status_changed.emit("Starting camera…")
 	else:
-		_load_replay(replay_path)
+		live = false
+		_replay_i = 0
+		_replay_t = 0.0
+		status_changed.emit("Demo replay · %d frames" % _frames.size())
 
 
 func _process(delta: float) -> void:
@@ -66,6 +99,7 @@ func _load_replay(path: String) -> void:
 	if f == null:
 		status_changed.emit("No replay at %s" % path)
 		return
+	_frames.clear()
 	while not f.eof_reached():
 		var line := f.get_line().strip_edges()
 		if line.is_empty():
@@ -73,13 +107,12 @@ func _load_replay(path: String) -> void:
 		var d = JSON.parse_string(line)
 		if d is Dictionary:
 			_frames.append(PerceptionFrame.from_dict(d))
-	status_changed.emit("Replay · %d frames" % _frames.size())
 
 
 func _step_replay(delta: float) -> void:
-	if _frames.is_empty():
+	if _frames.is_empty() or paused:
 		return
-	_replay_t += delta
+	_replay_t += delta * replay_speed
 	var t0: float = _frames[0].time_s
 	# emit every frame whose timestamp has passed
 	while _replay_i < _frames.size() and _frames[_replay_i].time_s - t0 <= _replay_t:
