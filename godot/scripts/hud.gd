@@ -45,7 +45,8 @@ func _ready() -> void:
 	# perf line (top right)
 	_perf = _label("", 14, Color("6b7479"))
 	_perf.set_anchors_preset(Control.PRESET_TOP_RIGHT)
-	_perf.offset_left = -360
+	_perf.offset_left = -720
+	_perf.grow_horizontal = Control.GROW_DIRECTION_BEGIN
 	_perf.offset_right = -24
 	_perf.offset_top = 20
 	_perf.offset_bottom = 44
