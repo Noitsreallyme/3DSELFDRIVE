@@ -39,7 +39,8 @@ class SDVizPlugin(godot: Godot) : GodotPlugin(godot) {
         val act = activity ?: return false
         if (act.checkSelfPermission(Manifest.permission.CAMERA) != PackageManager.PERMISSION_GRANTED) {
             pendingStart = true
-            act.requestPermissions(arrayOf(Manifest.permission.CAMERA), REQ)
+            // camera is required; location is optional (GPS speed improves motion prediction)
+            act.requestPermissions(arrayOf(Manifest.permission.CAMERA, Manifest.permission.ACCESS_FINE_LOCATION), REQ)
             return false
         }
         act.runOnUiThread {

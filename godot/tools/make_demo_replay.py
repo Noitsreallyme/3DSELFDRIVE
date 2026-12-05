@@ -4,14 +4,20 @@ phone records (Perception.startRecording), so the Godot scene can be tuned on a 
 
 Scenario: cruise at ~30 mph behind a lead car, traffic in both side lanes, cones on the
 right shoulder, a red light that stops us and turns green, then a stop sign.
-Noise is added to mimic real detections (jitter grows with distance).
+Also an oncoming car in the far-left lane and a person crossing at the stop sign.
+Noise is added to mimic real detections (jitter grows with distance). Motion predictions are
+then added the way the phone makes them (predict/annotate_replay.py), so paths show in replay.
 
     python3 godot/tools/make_demo_replay.py
 """
 import json
 import math
 import random
+import sys
 from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "predict"))
+from annotate_replay import annotate  # noqa: E402
 
 random.seed(7)
 HZ = 15
@@ -44,6 +50,8 @@ def main():
     lead_gap = 24.0
     left_s = -10.0  # SUV in the left lane, starts slightly behind
     right_s = 40.0  # box truck in the right lane
+    oncoming_s = 140.0  # oncoming car, far-left lane, world position
+    oncoming_id, bus_id, bus_wrap = 50, 4, 0  # a re-spawned object gets a new id, like the real tracker
     t = 0.0
     while t < DUR:
         v = speed_profile(t)
@@ -53,6 +61,13 @@ def main():
         lead_gap += (target_gap - lead_gap) * 0.02
         left_s += (v + 2.5 * (1 if v > 1 else 0)) * dt
         right_s += (v - 0.8 if v > 1 else 0) * dt
+        oncoming_s -= 12.0 * dt
+        if oncoming_s - ego_s < -5:
+            oncoming_s = ego_s + 150.0
+            oncoming_id += 1
+        if int(ego_s // 300) != bus_wrap:
+            bus_wrap = int(ego_s // 300)
+            bus_id = 60 + bus_wrap
 
         objs = []
 
@@ -67,7 +82,7 @@ def main():
         add(1, "car", random.gauss(0, 0.05), 0.75, lead_gap + 2.25)
         add(2, "car", -LANE, 0.75, left_s - ego_s + 40)
         add(3, "truck", LANE, 1.6, right_s - ego_s + 30)
-        add(4, "bus", -LANE, 1.6, 95 - (ego_s % 300) * 0.3)
+        add(bus_id, "bus", -LANE, 1.6, 95 - (ego_s % 300) * 0.3)
         for cid, cls, x, s in cones:
             add(cid, cls, x, 0.35, s - ego_s)
         state = "tl_red" if t < 26 else "tl_green"
@@ -78,12 +93,16 @@ def main():
         add(20, "stop_sign", LANE * 1.5 + 1.0, 2.2, stop_sign_s - ego_s)
         if 40 < t < 48:
             add(30, "person", LANE * 1.5 + 2.0, 0.85, 70 - (t - 40) * 13.4)
+        add(oncoming_id, "car", -2 * LANE, 0.75, oncoming_s - ego_s)
+        if 44 < t < 58:  # person crossing the road at the stop sign, right to left
+            add(31, "person", LANE * 2.2 - (t - 44) * 1.4, 0.85, stop_sign_s - ego_s - 4.0)
 
         lines.append(json.dumps({"t": int(t * 1000), "ms": round(random.uniform(28, 41), 1),
                                  "pitch": round(4.5 + random.gauss(0, 0.1), 2), "roll": 0.0,
                                  "speed": round(v, 2), "objs": objs}))
         t += dt
     OUT.parent.mkdir(parents=True, exist_ok=True)
+    lines = annotate(lines)
     OUT.write_text("\n".join(lines) + "\n")
     print(f"wrote {len(lines)} frames to {OUT}")
 

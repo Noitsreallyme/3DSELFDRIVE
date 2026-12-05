@@ -89,6 +89,9 @@ func set_status(t: String) -> void:
 
 func set_perf(fps_render: float, s: PerceptionFrame) -> void:
 	_perf.text = "%d fps · net %.0f ms %s · pitch %.1f°" % [roundi(fps_render), s.infer_ms, "GPU" if s.gpu else "CPU", s.pitch_deg]
+	if not is_nan(s.pred_ade):
+		# how far off our motion predictions were from where things actually went (this session)
+		_perf.text += "\nprediction error · avg %.1f m · at 3 s %.1f m" % [s.pred_ade, s.pred_fde]
 
 
 func toast(text: String, seconds := 2.5) -> void:

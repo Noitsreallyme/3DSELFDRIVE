@@ -99,6 +99,26 @@ chase camera, blue path ribbon that stops behind a lead car or before a red ligh
 heads with live lamp states, alert toasts ("Red light ahead"). Ego speed is estimated from how fast
 stationary objects (lights, signs, cones) approach. Lanes are a fixed 3-lane layout until the lane model exists.
 
+## Motion prediction: where everything is going vs where it actually went (predict/, Motion.kt)
+Every tracked car, truck, bus, bike, motorcycle and person gets a predicted path for the next
+0.5 to 3 s, live on the phone. Every prediction is stored and, when its time comes, checked against
+where the object was actually measured. The app shows the running error in the HUD
+("prediction error · avg 2.0 m · at 3 s 3.8 m") and draws each path on the road in the 3D view.
+- Baseline: a constant-velocity Kalman filter per track, in a world frame built from our own
+  gyro yaw and speed (GPS if location permission is granted, else estimated from parked things),
+  so our own braking and turning don't count against it. Must beat a "nothing moves" baseline.
+- Learned: a small MLP (ours, random init) that corrects the Kalman path from each track's last
+  1 s. Every drive recorded with the app is training data (positions, yaw, speed are logged).
+```bash
+python predict/eval_replay.py drives/                                   # score recorded drives (ADE / FDE)
+python predict/train_predictor.py drives/ --out runs/motion              # train the learned model
+python predict/eval_replay.py drives/ --net runs/motion/motion.json      # compare
+cp runs/motion/motion.json android/models/          # phone uses it if present
+```
+`predict/simulate.py` makes synthetic drives to test the code; only real drives say how good it is.
+The phone code (Motion.kt) and the Python reference give identical scores on the same drive
+(`android/hosttest/motion/run.sh`).
+
 ## What's verified (in a Linux sandbox, CPU only)
 - Frame extraction + dedupe, HSV traffic-light pre-label, dataset build split by video.
 - SDNet trains end to end (synthetic data: mAP@0.5 0.97 in 30 short epochs).

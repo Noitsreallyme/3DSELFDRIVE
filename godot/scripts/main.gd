@@ -15,6 +15,7 @@ var source: PerceptionSource
 var hud: Hud
 var road: Road
 var ribbon: PathRibbon
+var paths: PredPaths
 var ego: Node3D
 var _ego_wheels: Array = []
 var _actors := {}            # track id -> Actor
@@ -80,6 +81,9 @@ func _build_world() -> void:
 	ribbon.start_z = EGO_CENTER_Z - 2.45
 	add_child(ribbon)
 
+	paths = PredPaths.new()
+	add_child(paths)
+
 	var cam := Camera3D.new()
 	cam.fov = 52.0
 	cam.far = 400.0
@@ -118,7 +122,9 @@ func _on_state(s: PerceptionFrame) -> void:
 			add_child(a)
 			a.setup(id, cls, _off_mat)
 			_actors[id] = a
-		a.set_observation(p, cls, now)
+		# ego-frame position the path is relative to (prediction uses the raw y=0 ground point)
+		var ego_pos := Vector3(o["pos"].x, 0.0, o["pos"].z)
+		a.set_observation(p, cls, now, o.get("pred", PackedVector2Array()), ego_pos, s.speed_mps >= 0.0)
 	_alerts(s, now)
 
 
@@ -189,6 +195,7 @@ func _process(delta: float) -> void:
 			_actors.erase(id)
 
 	_steer_ribbon(delta)
+	paths.draw(_actors.values())
 	hud.set_speed(_speed)
 	if _last_state:
 		hud.set_perf(Engine.get_frames_per_second(), _last_state)

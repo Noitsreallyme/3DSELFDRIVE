@@ -26,6 +26,9 @@ var _lamps := {}                # "Red" -> MeshInstance3D
 var _off_mat: StandardMaterial3D
 var _appear := 0.0
 var _tl_state := ""
+## predicted path (Godot space, relative to `target`) at 0.5..3 s; empty = none
+var pred_rel := PackedVector3Array()
+var _yaw_goal := NAN
 
 
 static func family(c: String) -> String:
@@ -84,9 +87,19 @@ func _primitive(fam: String) -> Node3D:
 	return mi
 
 
-## pos is in Godot space already.
-func set_observation(pos: Vector3, c: String, now: float) -> void:
+## pos is in Godot space already. pred: (x, z) ego-frame points from perception (may be empty).
+## world_paths: true when our own speed is known, so paths are motion over ground (then they
+## also turn the model to face where it is going: oncoming traffic, crossing cars, turning).
+func set_observation(pos: Vector3, c: String, now: float, pred := PackedVector2Array(), ego_pos := Vector3.ZERO, world_paths := false) -> void:
 	target = pos
+	pred_rel.clear()
+	for q in pred:
+		pred_rel.append(Vector3(q.x - ego_pos.x, 0.0, -q.y + ego_pos.z))
+	_yaw_goal = NAN
+	if world_paths and pred_rel.size() >= 2 and family(c) in ["car", "truck", "bus", "motorcycle", "bicycle", "person"]:
+		var d := pred_rel[1]  # where it will be in 1 s
+		if Vector2(d.x, d.z).length() > 2.0:
+			_yaw_goal = atan2(d.x, d.z)
 	last_seen = now
 	if family(c) == "tl":
 		set_light_state(c)
@@ -114,6 +127,8 @@ func tick(delta: float, now: float, scroll: float) -> bool:
 		target.z += scroll
 	var k := 1.0 - exp(-delta * 8.0)
 	position = position.lerp(target, k)
+	if _model and not is_nan(_yaw_goal):
+		_model.rotation.y = lerp_angle(_model.rotation.y, _yaw_goal, 1.0 - exp(-delta * 4.0))
 	var age := now - last_seen
 	if age < GRACE_S:
 		_appear = min(1.0, _appear + delta * 5.0)

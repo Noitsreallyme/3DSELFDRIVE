@@ -31,6 +31,10 @@ data class Object3D(
     val score: Float,
     /** box in upright image pixels, for 2D overlays */
     val bx1: Float, val by1: Float, val bx2: Float, val by2: Float,
+    /** raw (unsmoothed) lifted position, what prediction is scored against */
+    val rx: Float = x, val rz: Float = z,
+    /** motion prediction: velocity over ground (ego axes, m/s) and path (x,z pairs at MotionConst.HORIZONS, ego frame now) */
+    val pred: Prediction? = null,
 )
 
 data class SceneState(
@@ -39,27 +43,35 @@ data class SceneState(
     val inferMs: Float, val gpu: Boolean, val fps: Float,
     val pitchDeg: Float, val rollDeg: Float,
     val objects: List<Object3D>,
+    val yawRad: Double = 0.0,
+    val speedMps: Float = -1f,
+    /** live prediction score this session (m): mean error over 0.5..3 s, error at 3 s, scored samples */
+    val predAde: Float = Float.NaN, val predFde: Float = Float.NaN, val predN: Int = 0,
 ) {
     /**
-     * Flat packing for the Godot bridge (one PackedFloat32Array per frame):
-     * [version=1, timeMs/1000, inferMs, gpu, fps, pitchDeg, rollDeg, n, then n x 9:
-     *  id, cls, x, y, z, length, width, height, score]
-     * Must match godot/scripts/scene_state.gd.
+     * Flat packing for the Godot bridge (one PackedFloat32Array per frame), version 2:
+     * header (12): [2, timeMs/1000, inferMs, gpu, fps, pitchDeg, rollDeg, n, speed, predAde, predFde, predN]
+     * then n x 23: id, cls, x, y, z, length, width, height, score, vx, vz, 6 x (px, pz)  (NaN = no prediction)
+     * Must match godot/scripts/perception_frame.gd.
      */
     fun pack(): FloatArray {
-        val out = FloatArray(8 + objects.size * STRIDE)
-        out[0] = 1f; out[1] = (timeMs % 10_000_000L) / 1000f; out[2] = inferMs; out[3] = if (gpu) 1f else 0f
+        val out = FloatArray(HEADER + objects.size * STRIDE)
+        out[0] = 2f; out[1] = (timeMs % 10_000_000L) / 1000f; out[2] = inferMs; out[3] = if (gpu) 1f else 0f
         out[4] = fps; out[5] = pitchDeg; out[6] = rollDeg; out[7] = objects.size.toFloat()
+        out[8] = speedMps; out[9] = predAde; out[10] = predFde; out[11] = predN.toFloat()
         objects.forEachIndexed { i, o ->
-            val b = 8 + i * STRIDE
+            val b = HEADER + i * STRIDE
             out[b] = o.id.toFloat(); out[b + 1] = o.cls.toFloat()
             out[b + 2] = o.x; out[b + 3] = o.y; out[b + 4] = o.z
             out[b + 5] = o.length; out[b + 6] = o.width; out[b + 7] = o.height; out[b + 8] = o.score
+            val p = o.pred
+            out[b + 9] = p?.vx ?: Float.NaN; out[b + 10] = p?.vz ?: Float.NaN
+            for (k in 0 until 12) out[b + 11 + k] = p?.path?.getOrNull(k) ?: Float.NaN
         }
         return out
     }
 
-    companion object { const val STRIDE = 9 }
+    companion object { const val HEADER = 12; const val STRIDE = 23 }
 }
 
 /**
@@ -82,6 +94,10 @@ class Perception(
     private val tracker = Tracker(group = { c -> if (names[c].startsWith("tl_")) -1 else c })
     private val lift = Lift(names)
     private val horizon = Horizon(ctx) { displayRotation() }
+    private val odometry = Odometry(ctx)
+    /** Motion prediction; uses the learned correction if assets/motion.json exists (predict/train_predictor.py). */
+    private val motion = MotionPredictor(
+        try { MotionNet.parse(ctx.assets.open("motion.json").bufferedReader().readText()) } catch (_: Exception) { null })
     private val exec = Executors.newSingleThreadExecutor()
     private val smooth = HashMap<Int, FloatArray>() // per-track 3D smoothing
     private var lastNs = 0L
@@ -103,6 +119,7 @@ class Perception(
     @OptIn(ExperimentalCamera2Interop::class)
     fun start(owner: LifecycleOwner, preview: Preview? = null) {
         horizon.start()
+        odometry.start()
         val future = ProcessCameraProvider.getInstance(ctx)
         future.addListener({
             val provider = future.get()
@@ -128,6 +145,7 @@ class Perception(
 
     fun stop() {
         horizon.stop()
+        odometry.stop()
         stopRecording()
     }
 
@@ -153,24 +171,35 @@ class Perception(
             val pitch = (if (horizon.valid) horizon.pitchRad else 0f) + Math.toRadians(cal.pitchOffsetDeg.toDouble()).toFloat()
             val roll = if (horizon.valid) horizon.rollRad else 0f
 
+            val tSec = android.os.SystemClock.elapsedRealtimeNanos() * 1e-9
             val alive = HashSet<Int>()
-            val objs = tracks.mapNotNull { t ->
+            val placed = tracks.mapNotNull { t ->
                 val p = lift.place(t, cal, pitch, roll) ?: return@mapNotNull null
                 alive += t.id
+                Pair(t, p)
+            }
+            smooth.keys.retainAll(alive)
+            // our speed from parked things (fallback when there is no GPS), then predict everyone's motion
+            odometry.observeStatic(tSec, placed.filter { (t, _) -> names[t.cls].let { n -> n.startsWith("tl_") || n == "stop_sign" || n == "cone" } }
+                .map { (t, p) -> Pair(t.id, p[2]) })
+            val speed = odometry.speed
+            val yaw = if (horizon.hasGyro) horizon.yawRad else 0.0
+            val preds = motion.step(tSec, yaw, speed, placed.map { (t, p) -> MotionPredictor.Obs(t.id, names[t.cls], p[0], p[2]) })
+            val objs = placed.map { (t, p) ->
                 val s = smooth.getOrPut(t.id) { p.copyOf() }
                 // distance gets more smoothing than lateral position (it's the noisier axis)
                 s[0] += 0.5f * (p[0] - s[0]); s[1] = p[1]; s[2] += 0.3f * (p[2] - s[2])
                 val pr = lift.prior(t.cls)
                 Object3D(t.id, t.cls, names[t.cls], s[0], s[1], s[2], pr.length, pr.width, pr.height, t.score,
-                    t.x1, t.y1, t.x2, t.y2)
+                    t.x1, t.y1, t.x2, t.y2, rx = p[0], rz = p[2], pred = preds[t.id])
             }
-            smooth.keys.retainAll(alive)
 
             val now = System.nanoTime()
             if (lastNs != 0L) fps = 0.9f * fps + 0.1f * (1e9f / (now - lastNs))
             lastNs = now
             val state = SceneState(System.currentTimeMillis(), fw, fh, r.inferMs, r.gpu, fps,
-                Math.toDegrees(pitch.toDouble()).toFloat(), Math.toDegrees(roll.toDouble()).toFloat(), objs)
+                Math.toDegrees(pitch.toDouble()).toFloat(), Math.toDegrees(roll.toDouble()).toFloat(), objs,
+                yaw, speed, motion.ade(), motion.fde(), motion.scored())
             recorder?.let { w -> w.write(toJson(state)); w.write("\n") }
             listener(state)
         } finally {
@@ -195,14 +224,29 @@ class Perception(
         }
     }
 
+    /** One recorded frame. Replays in Godot, and is training/eval data for motion prediction
+     *  (predict/eval_replay.py, predict/train_predictor.py): rx/rz raw positions, yaw, speed. */
     private fun toJson(s: SceneState): String = buildString {
         append("{\"t\":").append(s.timeMs).append(",\"ms\":").append(s.inferMs)
-        append(",\"pitch\":").append(s.pitchDeg).append(",\"roll\":").append(s.rollDeg).append(",\"objs\":[")
+        append(",\"pitch\":").append(s.pitchDeg).append(",\"roll\":").append(s.rollDeg)
+        append(",\"yaw\":").append(s.yawRad).append(",\"speed\":").append(s.speedMps)
+        if (!s.predAde.isNaN()) append(",\"ade\":").append(s.predAde).append(",\"fde\":").append(s.predFde)
+        append(",\"objs\":[")
         s.objects.forEachIndexed { i, o ->
             if (i > 0) append(',')
             append("{\"id\":").append(o.id).append(",\"cls\":\"").append(o.name).append("\",\"x\":").append(o.x)
             append(",\"y\":").append(o.y).append(",\"z\":").append(o.z).append(",\"score\":").append(o.score)
-            append(",\"box\":[").append(o.bx1).append(',').append(o.by1).append(',').append(o.bx2).append(',').append(o.by2).append("]}")
+            append(",\"rx\":").append(o.rx).append(",\"rz\":").append(o.rz)
+            append(",\"box\":[").append(o.bx1).append(',').append(o.by1).append(',').append(o.bx2).append(',').append(o.by2).append(']')
+            o.pred?.let { p ->
+                append(",\"vx\":").append(p.vx).append(",\"vz\":").append(p.vz).append(",\"pred\":[")
+                for (k in 0 until p.path.size / 2) {
+                    if (k > 0) append(',')
+                    append('[').append(p.path[2 * k]).append(',').append(p.path[2 * k + 1]).append(']')
+                }
+                append(']')
+            }
+            append('}')
         }
         append("]}")
     }
