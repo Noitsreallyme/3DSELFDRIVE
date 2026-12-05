@@ -47,18 +47,22 @@ data class SceneState(
     val speedMps: Float = -1f,
     /** live prediction score this session (m): mean error over 0.5..3 s, error at 3 s, scored samples */
     val predAde: Float = Float.NaN, val predFde: Float = Float.NaN, val predN: Int = 0,
+    /** camera health (CameraHealth): 0 ok, 1 degraded, 2 offline; reason code; raw measures */
+    val camState: Int = 0, val camReason: Int = 0, val luma: Float = 0f, val sharpness: Float = 0f,
 ) {
     /**
-     * Flat packing for the Godot bridge (one PackedFloat32Array per frame), version 2:
-     * header (12): [2, timeMs/1000, inferMs, gpu, fps, pitchDeg, rollDeg, n, speed, predAde, predFde, predN]
+     * Flat packing for the Godot bridge (one PackedFloat32Array per frame), version 3:
+     * header (14): [3, timeMs/1000, inferMs, gpu, fps, pitchDeg, rollDeg, n, speed, predAde, predFde, predN,
+     *               camState, camReason]
      * then n x 23: id, cls, x, y, z, length, width, height, score, vx, vz, 6 x (px, pz)  (NaN = no prediction)
      * Must match godot/scripts/perception_frame.gd.
      */
     fun pack(): FloatArray {
         val out = FloatArray(HEADER + objects.size * STRIDE)
-        out[0] = 2f; out[1] = (timeMs % 10_000_000L) / 1000f; out[2] = inferMs; out[3] = if (gpu) 1f else 0f
+        out[0] = 3f; out[1] = (timeMs % 10_000_000L) / 1000f; out[2] = inferMs; out[3] = if (gpu) 1f else 0f
         out[4] = fps; out[5] = pitchDeg; out[6] = rollDeg; out[7] = objects.size.toFloat()
         out[8] = speedMps; out[9] = predAde; out[10] = predFde; out[11] = predN.toFloat()
+        out[12] = camState.toFloat(); out[13] = camReason.toFloat()
         objects.forEachIndexed { i, o ->
             val b = HEADER + i * STRIDE
             out[b] = o.id.toFloat(); out[b + 1] = o.cls.toFloat()
@@ -71,7 +75,7 @@ data class SceneState(
         return out
     }
 
-    companion object { const val HEADER = 12; const val STRIDE = 23 }
+    companion object { const val HEADER = 14; const val STRIDE = 23 }
 }
 
 /**
@@ -95,9 +99,13 @@ class Perception(
     private val lift = Lift(names)
     private val horizon = Horizon(ctx) { displayRotation() }
     private val odometry = Odometry(ctx)
-    /** Motion prediction; uses the learned correction if assets/motion.json exists (predict/train_predictor.py). */
-    private val motion = MotionPredictor(
-        try { MotionNet.parse(ctx.assets.open("motion.json").bufferedReader().readText()) } catch (_: Exception) { null })
+    private val health = CameraHealth(ctx)
+    /** Predicting OTHER road users' motion is for a later version: off by default (no compute spent,
+     *  nothing shown). Recordings still log raw positions + yaw + speed, so it can be trained later. */
+    var predictOthers = false
+    private val motion by lazy {
+        MotionPredictor(try { MotionNet.parse(ctx.assets.open("motion.json").bufferedReader().readText()) } catch (_: Exception) { null })
+    }
     private val exec = Executors.newSingleThreadExecutor()
     private val smooth = HashMap<Int, FloatArray>() // per-track 3D smoothing
     private var lastNs = 0L
@@ -163,6 +171,7 @@ class Perception(
         try {
             val plane = image.planes[0]
             val rot = image.imageInfo.rotationDegrees
+            health.measure(plane.buffer, image.width, image.height, plane.rowStride)
             val r = detector.detect(plane.buffer, image.width, image.height, plane.rowStride, rot)
             autoPickBackend(r.inferMs)
             val tracks = tracker.step(r.dets)
@@ -184,7 +193,9 @@ class Perception(
                 .map { (t, p) -> Pair(t.id, p[2]) })
             val speed = odometry.speed
             val yaw = if (horizon.hasGyro) horizon.yawRad else 0.0
-            val preds = motion.step(tSec, yaw, speed, placed.map { (t, p) -> MotionPredictor.Obs(t.id, names[t.cls], p[0], p[2]) })
+            val preds = if (predictOthers)
+                motion.step(tSec, yaw, speed, placed.map { (t, p) -> MotionPredictor.Obs(t.id, names[t.cls], p[0], p[2]) })
+            else emptyMap()
             val objs = placed.map { (t, p) ->
                 val s = smooth.getOrPut(t.id) { p.copyOf() }
                 // distance gets more smoothing than lateral position (it's the noisier axis)
@@ -197,9 +208,13 @@ class Perception(
             val now = System.nanoTime()
             if (lastNs != 0L) fps = 0.9f * fps + 0.1f * (1e9f / (now - lastNs))
             lastNs = now
+            health.update(tSec, fps, tracks.map { it.score })
             val state = SceneState(System.currentTimeMillis(), fw, fh, r.inferMs, r.gpu, fps,
                 Math.toDegrees(pitch.toDouble()).toFloat(), Math.toDegrees(roll.toDouble()).toFloat(), objs,
-                yaw, speed, motion.ade(), motion.fde(), motion.scored())
+                yaw, speed,
+                if (predictOthers) motion.ade() else Float.NaN, if (predictOthers) motion.fde() else Float.NaN,
+                if (predictOthers) motion.scored() else 0,
+                health.state, health.reason, health.luma, health.sharpness)
             recorder?.let { w -> w.write(toJson(state)); w.write("\n") }
             listener(state)
         } finally {
@@ -231,6 +246,8 @@ class Perception(
         append(",\"pitch\":").append(s.pitchDeg).append(",\"roll\":").append(s.rollDeg)
         append(",\"yaw\":").append(s.yawRad).append(",\"speed\":").append(s.speedMps)
         if (!s.predAde.isNaN()) append(",\"ade\":").append(s.predAde).append(",\"fde\":").append(s.predFde)
+        append(",\"cam\":").append(s.camState).append(",\"cam_reason\":").append(s.camReason)
+        append(",\"lum\":").append(s.luma).append(",\"sharp\":").append(s.sharpness)
         append(",\"objs\":[")
         s.objects.forEachIndexed { i, o ->
             if (i > 0) append(',')

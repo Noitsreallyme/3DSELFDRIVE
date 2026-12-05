@@ -11,6 +11,7 @@ var _toast: PanelContainer
 var _toast_label: Label
 var _toast_until := 0.0
 var _rec: Button
+var _cam: CameraAlert
 
 signal record_toggled(on: bool)
 
@@ -63,6 +64,15 @@ func _ready() -> void:
 	_toast.visible = false
 	root.add_child(_toast)
 
+	# camera health card (bottom left; the toast moves above it while it shows)
+	_cam = CameraAlert.new()
+	_cam.set_anchors_preset(Control.PRESET_BOTTOM_LEFT)
+	_cam.offset_left = 28
+	_cam.offset_top = -CameraAlert.H - 24
+	_cam.offset_right = 28 + CameraAlert.W
+	_cam.offset_bottom = -24
+	root.add_child(_cam)
+
 	# record button (bottom right, small)
 	_rec = Button.new()
 	_rec.text = "● REC"
@@ -94,6 +104,11 @@ func set_perf(fps_render: float, s: PerceptionFrame) -> void:
 		_perf.text += "\nprediction error · avg %.1f m · at 3 s %.1f m" % [s.pred_ade, s.pred_fde]
 
 
+## 0 ok, 1 degraded, 2 offline; reason codes in camera_alert.gd
+func set_camera(state: int, reason: int) -> void:
+	_cam.set_state(state, reason)
+
+
 func toast(text: String, seconds := 2.5) -> void:
 	_toast_label.text = text
 	_toast.visible = true
@@ -101,6 +116,7 @@ func toast(text: String, seconds := 2.5) -> void:
 
 
 func _process(_d: float) -> void:
+	_toast.offset_top = -100 - (CameraAlert.H + 16 if _cam.is_showing() else 0)
 	if _toast.visible and Time.get_ticks_msec() / 1000.0 > _toast_until:
 		_toast.visible = false
 

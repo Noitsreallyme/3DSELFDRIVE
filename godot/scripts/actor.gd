@@ -26,9 +26,10 @@ var _lamps := {}                # "Red" -> MeshInstance3D
 var _off_mat: StandardMaterial3D
 var _appear := 0.0
 var _tl_state := ""
-## predicted path (Godot space, relative to `target`) at 0.5..3 s; empty = none
-var pred_rel := PackedVector3Array()
 var _yaw_goal := NAN
+var _prev_t := -1.0
+var _prev_pos := Vector3.ZERO
+var _vel := Vector3.ZERO        # over-ground velocity estimate (Godot space), smoothed
 
 
 static func family(c: String) -> String:
@@ -87,25 +88,28 @@ func _primitive(fam: String) -> Node3D:
 	return mi
 
 
-## pos is in Godot space already. pred: (x, z) ego-frame points from perception (may be empty).
-## world_paths: true when our own speed is known, so paths are motion over ground (then they
-## also turn the model to face where it is going: oncoming traffic, crossing cars, turning).
-func set_observation(pos: Vector3, c: String, now: float, pred := PackedVector2Array(), ego_pos := Vector3.ZERO, world_paths := false) -> void:
+## pos is in Godot space already. t: frame time (s); ego_speed: ours in m/s (< 0 unknown).
+## When our speed is known, the model turns to face its direction of travel over the ground
+## (oncoming traffic, crossing cars, people walking), from its observed motion only.
+func set_observation(pos: Vector3, c: String, now: float, t := -1.0, ego_speed := -1.0) -> void:
 	target = pos
-	pred_rel.clear()
-	for q in pred:
-		pred_rel.append(Vector3(q.x - ego_pos.x, 0.0, -q.y + ego_pos.z))
-	_yaw_goal = NAN
-	if world_paths and pred_rel.size() >= 2 and family(c) in ["car", "truck", "bus", "motorcycle", "bicycle", "person"]:
-		# face where it will be in 3 s, once it is clearly moving (people walk slowly: lower bar)
-		var d := pred_rel[pred_rel.size() - 1]
-		if Vector2(d.x, d.z).length() > (1.2 if family(c) == "person" else 4.0):
-			_yaw_goal = atan2(d.x, d.z)
 	last_seen = now
 	if family(c) == "tl":
 		set_light_state(c)
 	if _appear == 0.0:
 		position = pos  # first sighting: no slide-in from the origin
+	if t >= 0.0 and _prev_t >= 0.0 and ego_speed >= 0.0:
+		var dt := t - _prev_t
+		if dt > 0.03 and dt < 0.5:
+			# relative motion + ours (we drive toward -Z)
+			var v := (pos - _prev_pos) / dt + Vector3(0, 0, -ego_speed)
+			v.y = 0.0
+			_vel = _vel.lerp(v, 0.15)
+			var moving := 0.8 if family(c) == "person" else 2.5
+			if family(c) in ["car", "truck", "bus", "motorcycle", "bicycle", "person"] and _vel.length() > moving:
+				_yaw_goal = atan2(_vel.x, _vel.z)
+	_prev_t = t
+	_prev_pos = pos
 
 
 func set_light_state(c: String) -> void:

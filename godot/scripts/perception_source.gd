@@ -16,6 +16,8 @@ var live := false
 var _plugin: Object
 var _names := PackedStringArray()
 var _last_frame := -1
+var _last_frame_at := -1.0   # seconds; for the "no camera frames" watchdog
+var camera_error := false
 
 # replay
 var _frames: Array = []  # Array[PerceptionFrame]
@@ -26,7 +28,9 @@ var _replay_i := 0
 func _ready() -> void:
 	if Engine.has_singleton(PLUGIN):
 		_plugin = Engine.get_singleton(PLUGIN)
-		_plugin.connect("perception_error", func(msg): status_changed.emit("Perception error: %s" % msg))
+		_plugin.connect("perception_error", func(msg):
+			camera_error = true
+			status_changed.emit("Perception error: %s" % msg))
 		_plugin.connect("perception_started", func(): status_changed.emit("Live"))
 		live = true
 		_plugin.start()
@@ -47,6 +51,7 @@ func _poll_plugin() -> void:
 	if frame == _last_frame:
 		return
 	_last_frame = frame
+	_last_frame_at = Time.get_ticks_msec() / 1000.0
 	if _names.is_empty():
 		_names = PackedStringArray(_plugin.getClassNames())
 		if _names.is_empty():
@@ -83,6 +88,13 @@ func _step_replay(delta: float) -> void:
 	if _replay_i >= _frames.size() and replay_loop:
 		_replay_i = 0
 		_replay_t = 0.0
+
+
+## Live only: seconds since the last camera frame (-1 before the first one).
+func seconds_since_frame() -> float:
+	if not live or _last_frame_at < 0.0:
+		return -1.0
+	return Time.get_ticks_msec() / 1000.0 - _last_frame_at
 
 
 func start_recording() -> String:

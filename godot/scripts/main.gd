@@ -15,7 +15,6 @@ var source: PerceptionSource
 var hud: Hud
 var road: Road
 var ribbon: PathRibbon
-var paths: PredPaths
 var ego: Node3D
 var _ego_wheels: Array = []
 var _actors := {}            # track id -> Actor
@@ -81,8 +80,6 @@ func _build_world() -> void:
 	ribbon.start_z = EGO_CENTER_Z - 2.45
 	add_child(ribbon)
 
-	paths = PredPaths.new()
-	add_child(paths)
 
 	var cam := Camera3D.new()
 	cam.fov = 52.0
@@ -122,10 +119,10 @@ func _on_state(s: PerceptionFrame) -> void:
 			add_child(a)
 			a.setup(id, cls, _off_mat)
 			_actors[id] = a
-		# ego-frame position the path is relative to (prediction uses the raw y=0 ground point)
-		var ego_pos := Vector3(o["pos"].x, 0.0, o["pos"].z)
-		a.set_observation(p, cls, now, o.get("pred", PackedVector2Array()), ego_pos, s.speed_mps >= 0.0)
+		a.set_observation(p, cls, now, s.time_s, s.speed_mps)
 	_alerts(s, now)
+	if not source.live or source.seconds_since_frame() < 1.5:
+		hud.set_camera(s.cam_state, s.cam_reason)
 
 
 ## Ego speed: when we drive, stationary things (lights, signs, cones) approach at our speed.
@@ -194,15 +191,14 @@ func _process(delta: float) -> void:
 			a.queue_free()
 			_actors.erase(id)
 
+	_camera_watchdog()
 	_steer_ribbon(delta)
-	paths.draw(_actors.values())
 	hud.set_speed(_speed)
 	if _last_state:
 		hud.set_perf(Engine.get_frames_per_second(), _last_state)
 
 
-## Path ribbon stops short of a lead vehicle or a person in our lane (now or predicted within
-## 2 s), or a red/yellow light ahead.
+## Path ribbon stops short of a lead vehicle or a person in our lane, or a red/yellow light ahead.
 func _steer_ribbon(delta: float) -> void:
 	var length := 45.0
 	for id in _actors:
@@ -211,12 +207,7 @@ func _steer_ribbon(delta: float) -> void:
 		if fwd < 3.0:
 			continue
 		var fam := Actor.family(a.cls)
-		# in our lane now, or predicted to be within the next 2 s (cutting in, stepping out)
 		var in_lane := absf(a.target.x) < (1.6 if fam in VEHICLES else 2.0)
-		for k in mini(a.pred_rel.size(), 4):
-			var q: Vector3 = a.target + a.pred_rel[k]
-			if absf(q.x) < 1.6 and -q.z > 3.0:
-				in_lane = true
 		if fam in VEHICLES and in_lane:
 			length = minf(length, fwd - 2.25 - 2.5 + ribbon.start_z)  # rear bumper minus a 2.5 m gap
 		elif fam == "person" and in_lane:
@@ -224,6 +215,17 @@ func _steer_ribbon(delta: float) -> void:
 		elif a.cls in ["tl_red", "tl_yellow"] and absf(a.target.x) < 8.0:
 			length = minf(length, fwd - 10.0 + ribbon.start_z)  # stop line ~10 m before a mast-arm light
 	ribbon.steer(maxf(length, 2.0), 0.0, delta)
+
+
+## Frames stop arriving (camera stalled, app lost the camera) or the plugin reported an error:
+## the phone can't tell us itself, so the 3D view decides.
+func _camera_watchdog() -> void:
+	if not source.live:
+		return
+	if source.camera_error:
+		hud.set_camera(2, 7)
+	elif source.seconds_since_frame() > 1.5:
+		hud.set_camera(2, 6)
 
 
 func _on_record(on: bool) -> void:
