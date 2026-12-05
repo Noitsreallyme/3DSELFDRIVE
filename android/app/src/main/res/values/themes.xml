@@ -1,0 +1,6 @@
+<resources>
+    <style name="Theme.SDViz" parent="Theme.AppCompat.NoActionBar">
+        <item name="android:windowFullscreen">true</item>
+        <item name="android:windowBackground">@android:color/black</item>
+    </style>
+</resources>

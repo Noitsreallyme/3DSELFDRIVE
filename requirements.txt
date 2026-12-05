@@ -1,0 +1,9 @@
+# Dev-time only (training box / RunPod). Nothing here ships in the phone app.
+torch>=2.3
+numpy
+opencv-python-headless
+pyyaml
+onnx
+onnxruntime
+pnnx
+ncnn

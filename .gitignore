@@ -1,0 +1,15 @@
+__pycache__/
+*.pyc
+runs/
+deploy/
+/data_cache/
+android/.gradle/
+android/build/
+android/app/build/
+android/app/.cxx/
+android/local.properties
+android/app/src/main/cpp/ncnn-*/
+android/app/src/main/assets/sdnet*
+godot/.godot/
+godot/android/build/
+*.zip
