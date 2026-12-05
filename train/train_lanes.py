@@ -1,0 +1,171 @@
+#!/usr/bin/env python3
+"""Train SDLane (our lane model) from random init.
+
+    python train/train_lanes.py --list-dir /workspace/data/lanes --epochs 60 --batch 64 --out runs/lanes
+
+--list-dir must hold train.txt / val.txt listing lane JSONs (runpod/pipeline_lanes.sh makes them).
+Metrics (val): row accuracy = GT rows predicted within 20 px (at 1280 px width) / GT rows;
+false-row rate = predicted rows where there is no line / predicted rows; type accuracy per line.
+Rough 3090/4090 budget at 384x224, batch 64: ~70k images/epoch ~ 4-5 min -> 60 epochs ~ 4-5 h.
+"""
+from __future__ import annotations
+
+import argparse
+import json
+import math
+import sys
+import time
+from pathlib import Path
+
+import torch
+import torch.nn.functional as F
+from torch.utils.data import DataLoader
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from lane_data import LaneDataset  # noqa: E402
+from lane_model import NUM_TYPES, LaneConfig, SDLane  # noqa: E402
+from train import EMA  # noqa: E402
+
+
+def lane_loss(loc, typ, t, cfg: LaneConfig, w_exp=0.5, w_typ=0.3):
+    G = cfg.cells
+    gt = t["loc"]  # [B, R, S]
+    l_cls = F.cross_entropy(loc.float(), gt, weight=None)
+    # expectation L1 on rows that have a line: sharpens sub-cell position
+    prob = torch.softmax(loc[:, :G].float(), 1)
+    idx = torch.arange(G, device=loc.device, dtype=torch.float32).view(1, G, 1, 1)
+    exp = (prob * idx).sum(1)
+    pos = gt < G
+    l_exp = (exp - gt.float()).abs()[pos].mean() / G * 10 if pos.any() else loc.sum() * 0
+    # neighbouring rows of one line should move smoothly (structural prior)
+    d = prob[:, :, 1:] - prob[:, :, :-1]
+    l_sim = d.abs().sum(1).mean() * 0.1
+    tl = F.cross_entropy(typ.float(), t["typ"], reduction="none")  # [B, S]
+    l_typ = (tl * t["typ_known"]).sum() / t["typ_known"].sum().clamp(min=1)
+    total = l_cls + w_exp * l_exp + l_sim + w_typ * l_typ
+    return total, {"cls": l_cls.item(), "exp": float(l_exp), "sim": l_sim.item(), "typ": l_typ.item()}
+
+
+@torch.no_grad()
+def evaluate(model, loader, dev, cfg: LaneConfig):
+    model.eval()
+    G = cfg.cells
+    hit = gt_rows = pred_rows = false_rows = 0
+    typ_ok = typ_n = 0
+    for x, t in loader:
+        loc, typ = model(x.to(dev))
+        prob = torch.softmax(loc.float(), 1).cpu()
+        gt = t["loc"]
+        present = prob[:, G] < 0.5                                   # [B, R, S]
+        cells = torch.arange(G, dtype=torch.float32).view(1, G, 1, 1) + 0.5
+        xpred = (prob[:, :G] * cells).sum(1) / prob[:, :G].sum(1).clamp(min=1e-6)
+        has = gt < G
+        tol = 20.0 / 1280.0 * G                                      # 20 px at 1280 width, in cells
+        hit += ((xpred - (gt.float() + 0.5)).abs() < tol)[has & present].sum().item()
+        gt_rows += has.sum().item()
+        pred_rows += present.sum().item()
+        false_rows += (present & ~has).sum().item()
+        tp = typ.argmax(1).cpu()
+        known = (t["typ_known"] > 0) & (t["typ"] < NUM_TYPES)
+        typ_ok += (tp == t["typ"])[known].sum().item()
+        typ_n += known.sum().item()
+    acc = hit / max(gt_rows, 1)
+    fr = false_rows / max(pred_rows, 1)
+    return acc, fr, typ_ok / max(typ_n, 1)
+
+
+def main() -> int:
+    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap.add_argument("--list-dir", type=Path, required=True)
+    ap.add_argument("--out", type=Path, default=Path("runs/lanes"))
+    ap.add_argument("--w", type=int, default=384)
+    ap.add_argument("--h", type=int, default=224)
+    ap.add_argument("--rows", type=int, default=18)
+    ap.add_argument("--cells", type=int, default=100)
+    ap.add_argument("--width", type=float, default=1.0)
+    ap.add_argument("--epochs", type=int, default=60)
+    ap.add_argument("--batch", type=int, default=64)
+    ap.add_argument("--lr", type=float, default=2e-3)
+    ap.add_argument("--wd", type=float, default=5e-4)
+    ap.add_argument("--warmup", type=int, default=2)
+    ap.add_argument("--workers", type=int, default=8)
+    ap.add_argument("--device", default="cuda" if torch.cuda.is_available() else "cpu")
+    ap.add_argument("--init", type=Path, default=None)
+    ap.add_argument("--eval-every", type=int, default=5)
+    ap.add_argument("--max-iters", type=int, default=0)
+    args = ap.parse_args()
+
+    cfg = LaneConfig(args.w, args.h, args.rows, args.cells)
+    dev = torch.device(args.device)
+    torch.backends.cudnn.benchmark = True
+    tr = LaneDataset(args.list_dir / "train.txt", cfg, train=True)
+    va = LaneDataset(args.list_dir / "val.txt", cfg, train=False)
+    tl = DataLoader(tr, args.batch, shuffle=True, num_workers=args.workers, pin_memory=True,
+                    drop_last=len(tr) > args.batch, persistent_workers=args.workers > 0)
+    vl = DataLoader(va, args.batch, shuffle=False, num_workers=args.workers)
+
+    model = SDLane(cfg, args.width).to(dev)
+    if args.init:
+        sd = torch.load(args.init, map_location="cpu")["model"]
+        own = model.state_dict()
+        model.load_state_dict({k: v for k, v in sd.items() if k in own and v.shape == own[k].shape}, strict=False)
+    decay = [p for p in model.parameters() if p.ndim > 1]
+    no_decay = [p for p in model.parameters() if p.ndim <= 1]
+    opt = torch.optim.AdamW([{"params": decay, "weight_decay": args.wd}, {"params": no_decay, "weight_decay": 0}], lr=args.lr)
+    spe = args.max_iters or len(tl)
+    total, warm = args.epochs * spe, args.warmup * spe
+
+    def lr_at(step):
+        if step < warm:
+            return args.lr * (step + 1) / warm
+        return args.lr * (0.02 + 0.98 * 0.5 * (1 + math.cos(math.pi * (step - warm) / max(1, total - warm))))
+
+    amp = dev.type == "cuda"
+    scaler = torch.amp.GradScaler("cuda", enabled=amp)
+    ema = EMA(model, tau=1000)
+    args.out.mkdir(parents=True, exist_ok=True)
+    meta = {"cfg": cfg.to_dict(), "width": args.width}
+    (args.out / "meta.json").write_text(json.dumps(meta, indent=2))
+
+    best, step = -1.0, 0
+    for ep in range(args.epochs):
+        model.train()
+        t0, run, n = time.time(), {}, 0
+        for it, (x, t) in enumerate(tl):
+            if args.max_iters and it >= args.max_iters:
+                break
+            for g in opt.param_groups:
+                g["lr"] = lr_at(step)
+            x = x.to(dev, non_blocking=True)
+            t = {k: v.to(dev, non_blocking=True) for k, v in t.items()}
+            with torch.autocast(dev.type, dtype=torch.float16, enabled=amp):
+                loc, typ = model(x)
+            loss, parts = lane_loss(loc, typ, t, cfg)
+            opt.zero_grad(set_to_none=True)
+            scaler.scale(loss).backward()
+            scaler.unscale_(opt)
+            torch.nn.utils.clip_grad_norm_(model.parameters(), 10.0)
+            scaler.step(opt)
+            scaler.update()
+            ema.update(model)
+            step += 1
+            n += 1
+            for k, v in parts.items():
+                run[k] = run.get(k, 0) + v
+        print(f"epoch {ep + 1}/{args.epochs} " + " ".join(f"{k}={v / max(n, 1):.3f}" for k, v in run.items())
+              + f" {time.time() - t0:.0f}s", flush=True)
+        ck = {"model": ema.m.state_dict(), "meta": meta, "epoch": ep + 1}
+        torch.save(ck, args.out / "last.pt")
+        if (ep + 1) % args.eval_every == 0 or ep + 1 == args.epochs:
+            acc, fr, ta = evaluate(ema.m, vl, dev, cfg)
+            print(f"  val row-acc={acc:.4f} false-rows={fr:.4f} type-acc={ta:.4f}", flush=True)
+            score = acc - fr
+            if score > best:
+                best = score
+                torch.save(ck, args.out / "best.pt")
+    print(f"done -> {args.out / 'best.pt'}")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

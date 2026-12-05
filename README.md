@@ -53,6 +53,15 @@ bash runpod/pipeline.sh                                # convert → train from 
 From scratch needs a long run: plan **~12–16 h on a 3090/4090-class pod** for stage A (120 epochs over ~70k frames).
 `EPOCHS_A=40 bash runpod/pipeline.sh` gives a usable first model in ~4–5 h.
 
+### 2b. Lane model (RunPod, after get_bdd100k.sh)
+```bash
+bash runpod/pipeline_lanes.sh      # BDD100K lane labels -> SDLane from scratch -> NCNN INT8
+```
+SDLane is our row-anchor lane model: for 18 image rows × 4 lines (left-left, ego-left, ego-right,
+right-right) it picks which of 100 cells the line crosses (or "absent"), plus each line's type
+(solid/dashed, white/yellow). ~4–5 h for 60 epochs. Optional extra data: TuSimple under
+`/workspace/data/tusimple` is picked up automatically.
+
 ### 3. Debug app: verify the model and distances (Android Studio)
 ```bash
 cd android && ./fetch_ncnn.sh
@@ -88,6 +97,9 @@ stationary objects (lights, signs, cones) approach. Lanes are a fixed 3-lane lay
   KL calibration broke the model completely, so the script uses ACIQ.
 - The app's C++ preprocessing + decoder match Python box-for-box, including 90° rotated frames (android/hosttest).
 - Kotlin tracker: keeps IDs through a missed frame, ignores a one-frame traffic-light color glitch.
+- Lane model: converter merges BDD's double-edge polylines and assigns ego-relative slots; SDLane
+  learns on synthetic roads (row accuracy 67%, line type 94% after a short run); INT8 vs fp32 agree on
+  99.8% of rows within ~1 px.
 - 3D lift: projected synthetic boxes back to 3D within ~1% (level) and ~3% (6° pitch + 4° roll).
 - Kotlin perception core and Godot plugin compile (against Android/Godot 4.7.2 jars); GDScript parses.
 - Not yet compiled/run: the CameraX parts and full APKs (the sandbox can't reach Google's Android SDK
