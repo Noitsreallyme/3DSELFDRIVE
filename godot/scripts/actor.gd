@@ -97,8 +97,9 @@ func set_observation(pos: Vector3, c: String, now: float, pred := PackedVector2A
 		pred_rel.append(Vector3(q.x - ego_pos.x, 0.0, -q.y + ego_pos.z))
 	_yaw_goal = NAN
 	if world_paths and pred_rel.size() >= 2 and family(c) in ["car", "truck", "bus", "motorcycle", "bicycle", "person"]:
-		var d := pred_rel[1]  # where it will be in 1 s
-		if Vector2(d.x, d.z).length() > 2.0:
+		# face where it will be in 3 s, once it is clearly moving (people walk slowly: lower bar)
+		var d := pred_rel[pred_rel.size() - 1]
+		if Vector2(d.x, d.z).length() > (1.2 if family(c) == "person" else 4.0):
 			_yaw_goal = atan2(d.x, d.z)
 	last_seen = now
 	if family(c) == "tl":

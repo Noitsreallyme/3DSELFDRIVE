@@ -2,11 +2,13 @@ class_name Road
 extends Node3D
 ## Stylized road built from the Blender kit: pale asphalt, dashed lane lines that
 ## scroll with ego speed, solid edge lines and curbs. Forward is -Z.
-## Until the lane model lands, lanes are drawn at a fixed layout around the ego lane.
+## Until the lane model lands, lanes are drawn at a fixed layout around the ego lane:
+## one oncoming lane (double yellow), one lane each side of ours going our way.
 
 const LANE_W := 3.7
-const LANES_LEFT := 1    # lanes to the left of ours
+const LANES_LEFT := 2    # lanes to the left of ours (the outermost ONCOMING of them carry oncoming traffic)
 const LANES_RIGHT := 1
+const ONCOMING := 1      # oncoming lanes, split from ours by a double yellow center line
 const NEAR_Z := 30.0     # behind the camera
 const FAR_Z := -220.0
 const DASH_PERIOD := 12.0  # US: 3 m dash + 9 m gap
@@ -15,12 +17,16 @@ var _dash_mm: MultiMeshInstance3D
 var _offset := 0.0
 # Light theme: white paint vanishes on the pale road, so markings are drawn as soft grey lines.
 var _line_mat: StandardMaterial3D
+var _yellow_mat: StandardMaterial3D
 
 
 func _ready() -> void:
 	_line_mat = StandardMaterial3D.new()
 	_line_mat.albedo_color = Color("9aa3a8")
 	_line_mat.roughness = 1.0
+	_yellow_mat = StandardMaterial3D.new()
+	_yellow_mat.albedo_color = Color("c9a640")
+	_yellow_mat.roughness = 1.0
 	var length := NEAR_Z - FAR_Z
 	var mid_z := (NEAR_Z + FAR_Z) / 2.0
 	var left_edge := -LANE_W * (LANES_LEFT + 0.5)
@@ -57,6 +63,17 @@ func _ready() -> void:
 		mi.scale = Vector3(1, 1, length)
 		add_child(mi)
 
+	# double yellow center line between our direction and the oncoming lanes
+	if ONCOMING > 0:
+		var cx := (-LANES_LEFT + ONCOMING - 0.5) * LANE_W
+		for dx in [-0.15, 0.15]:
+			var mi := MeshInstance3D.new()
+			mi.mesh = solid
+			mi.material_override = _yellow_mat
+			mi.position = Vector3(cx + dx, 0.002, mid_z)
+			mi.scale = Vector3(1, 1, length)
+			add_child(mi)
+
 	# curbs: the kerb rises toward +X with the road edge at x = 0; rotate the left one 180 deg
 	var curb := _mesh_from("res://models/RoadEdge_Curb.glb")
 	for side in [-1, 1]:
@@ -75,6 +92,8 @@ func _ready() -> void:
 	mm.mesh = dash
 	var xs: Array = []
 	for i in range(-LANES_LEFT, LANES_RIGHT):
+		if ONCOMING > 0 and i == -LANES_LEFT + ONCOMING - 1:
+			continue  # that's the double yellow
 		xs.append((i + 0.5) * LANE_W)
 	var per_line := int(ceil(length / DASH_PERIOD)) + 1
 	mm.instance_count = xs.size() * per_line

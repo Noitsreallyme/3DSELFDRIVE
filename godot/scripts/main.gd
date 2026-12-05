@@ -201,7 +201,8 @@ func _process(delta: float) -> void:
 		hud.set_perf(Engine.get_frames_per_second(), _last_state)
 
 
-## Path ribbon stops short of a lead vehicle in our lane or a red/yellow light ahead.
+## Path ribbon stops short of a lead vehicle or a person in our lane (now or predicted within
+## 2 s), or a red/yellow light ahead.
 func _steer_ribbon(delta: float) -> void:
 	var length := 45.0
 	for id in _actors:
@@ -210,8 +211,16 @@ func _steer_ribbon(delta: float) -> void:
 		if fwd < 3.0:
 			continue
 		var fam := Actor.family(a.cls)
-		if fam in VEHICLES and absf(a.target.x) < 1.6:
+		# in our lane now, or predicted to be within the next 2 s (cutting in, stepping out)
+		var in_lane := absf(a.target.x) < (1.6 if fam in VEHICLES else 2.0)
+		for k in mini(a.pred_rel.size(), 4):
+			var q: Vector3 = a.target + a.pred_rel[k]
+			if absf(q.x) < 1.6 and -q.z > 3.0:
+				in_lane = true
+		if fam in VEHICLES and in_lane:
 			length = minf(length, fwd - 2.25 - 2.5 + ribbon.start_z)  # rear bumper minus a 2.5 m gap
+		elif fam == "person" and in_lane:
+			length = minf(length, fwd - 4.0 + ribbon.start_z)         # stop well short of people
 		elif a.cls in ["tl_red", "tl_yellow"] and absf(a.target.x) < 8.0:
 			length = minf(length, fwd - 10.0 + ribbon.start_z)  # stop line ~10 m before a mast-arm light
 	ribbon.steer(maxf(length, 2.0), 0.0, delta)
