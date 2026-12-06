@@ -54,13 +54,19 @@ adb install -r android/app/build/outputs/apk/debug/app-debug.apk
 Or copy the APKs to the phone/tablet and open them (allow "install unknown apps").
 First launch asks for Camera (needed for live) and Location (optional: GPS speed for self-learning).
 
-## 5. Calibrate distance (DEBUG > DISTANCE / CALIBRATION, live camera only)
-1. Check the focal line. "factory intrinsics" or "lens specs" is good; "GUESS" means the phone gave
-   no lens data and every distance will be off by the same factor.
-2. Set the camera height (lens above the road; sedan windshield ~1.2-1.3 m, SUV ~1.5-1.7 m) and Apply.
-3. Park check: stop straight behind a parked car on a flat road, tape-measure lens to its rear
-   bumper, enter the distance, press Calibrate. This solves and saves the pitch offset.
-4. Drive and watch the dashed horizon in the camera view (it should sit where the lanes meet) and
-   the per-object table: "road" and "size" should agree (s/r near 1.00). The hint under the table
-   says whether a mismatch looks like a height error (constant) or a pitch error (grows with distance).
-Settings persist in the app's `calibration.json`.
+## 5. Distance calibration (automatic; DEBUG > DISTANCE / CALIBRATION to inspect or override)
+Nothing to do: every start it reads the lens focal length from the phone (Camera2 factory intrinsics,
+else lens specs), levels with the IMU (gravity pitch + roll), and while driving it fits camera height
+and tilt offset from the cars it sees (AutoCalib.kt: road-contact angle vs size distance across
+hundreds of cars), saved to the app's `calibration.json` so the next start continues from there.
+It settles within ~2 minutes of traffic (host test: `android/hosttest/autocalib/run.sh`).
+The debug section shows the auto status (height ± and tilt ±, samples, refits).
+
+Manual overrides (each locks that value until "Back to auto"):
+- camera height entry and tilt slider;
+- park check: stop straight behind a parked car, tape-measure lens to its rear bumper, enter it,
+  press Calibrate (solves the tilt exactly; removes the average-car-height scale assumption);
+- camera view with the assumed horizon (should sit where the lanes meet), and the per-object table
+  of road vs size distance (s/r near 1.00 = consistent).
+Lane vanishing point: `Perception.observeHorizon()` is ready for it; it starts feeding once the
+lane model runs on the phone.

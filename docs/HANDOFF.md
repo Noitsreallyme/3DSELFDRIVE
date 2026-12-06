@@ -118,15 +118,19 @@ Known gotchas:
   then fuses them. Debug menu shows both ("road", "size") and their ratio.
 - Horizon row in the image: `y = cy − fy·tan(pitch)`.
 - Park check ("I'm X m behind a car"): offset = atan(h/d) − atan((y_bottom − cy)/fy) − gravityPitch.
+- Self-calibration (AutoCalib.kt): for each whole, confident car, beta = box-bottom angle below level
+  (IMU-levelled) and zs = fy·1.5 m/boxHeightPx. Flat road: tan(beta + offset) = height / zs. Robust
+  Gauss-Newton in ln(zs)-space (noise lives in zs), priors around the saved answer that tighten with
+  persisted evidence, step-limited (5 cm, 0.5° per refit). Manual edits set autoHeight/autoPitch=false.
 - Debug menu → DISTANCE / CALIBRATION has all manual tools (height, pitch slider, park check, size-prior
   height suggestion, camera view with the assumed horizon).
 
 ## 8. Open issues / next steps (in priority order)
 
-1. **Automatic calibration on every startup** (owner's request, in progress): intrinsics + IMU at start,
-   size-prior consensus on cars to solve camera height, horizon from the lane vanishing point once the lane
-   model runs on the phone, online refinement while driving, persisted, manual tools kept as overrides.
-2. Wire SDLane v2 into the phone (NCNN, second net) and draw lane lines/curbs/stop lines in Godot.
+1. Automatic calibration is implemented (AutoCalib.kt, see BUILD_DEMO_APK.md section 5) but not yet
+   tested on a real drive. Watch DEBUG > auto status. Known: absolute scale rests on an average car height
+   of 1.5 m (CAR_H); the host test shows ~2 % height error from car-height spread.
+2. Wire SDLane v2 (then call `Perception.observeHorizon()` with the lane vanishing point) into the phone (NCNN, second net) and draw lane lines/curbs/stop lines in Godot.
 3. Rebuild the APK with the newest detector checkpoint (fp32); re-check INT8 per class later.
 4. Confirm the v5 debug UI compiles/works on device (written without a local Godot/Android build).
 5. Stage B fine-tune on the owner's recorded drives (DriveRecorder output) once enough is collected.

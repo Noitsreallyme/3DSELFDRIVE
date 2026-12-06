@@ -38,6 +38,8 @@ var _pitch_lbl: Label
 var _park: SpinBox
 var _calib_synced := false
 var _suggest_h := NAN
+var _auto: Label
+var _auto_t := 0.0
 
 
 func _init(src: PerceptionSource, h: Hud) -> void:
@@ -240,6 +242,12 @@ func _draw_bev() -> void:
 
 func _build_calibration(v: VBoxContainer) -> void:
 	v.add_child(_title("DISTANCE / CALIBRATION"))
+	v.add_child(_small("Self-calibrates while you drive (camera height + tilt from the cars it sees).\nManual changes below lock that value until you press Back to auto."))
+	_auto = _small("")
+	_auto.autowrap_mode = TextServer.AUTOWRAP_WORD_SMART
+	_auto.custom_minimum_size = Vector2(400, 0)
+	v.add_child(_auto)
+	v.add_child(_button("Back to auto (height + tilt)", _back_to_auto))
 	_calib = _small("")
 	_calib.autowrap_mode = TextServer.AUTOWRAP_WORD_SMART
 	_calib.custom_minimum_size = Vector2(400, 0)
@@ -260,7 +268,7 @@ func _build_calibration(v: VBoxContainer) -> void:
 	_height.value = 1.3
 	_height.tooltip_text = "Lens height above the road. Sedan windshield ~1.2-1.3 m, SUV ~1.5-1.7 m."
 	r1.add_child(_height)
-	r1.add_child(_button("Apply", func(): _apply_mount(_height.value, _pitch.value)))
+	r1.add_child(_button("Apply", func(): _apply_mount(_height.value, _cur_pitch())))
 	v.add_child(r1)
 
 	var r2 := HBoxContainer.new()
@@ -273,7 +281,7 @@ func _build_calibration(v: VBoxContainer) -> void:
 	_pitch.step = 0.1
 	_pitch.size_flags_horizontal = Control.SIZE_EXPAND_FILL
 	_pitch.value_changed.connect(func(x): _pitch_lbl.text = "Pitch offset %+.1f°" % x)
-	_pitch.drag_ended.connect(func(_changed): _apply_mount(_height.value, _pitch.value))
+	_pitch.drag_ended.connect(func(_changed): _apply_mount(_cur_height(), _pitch.value))
 	r2.add_child(_pitch)
 	r2.add_child(_button("Zero", _zero_pitch))
 	v.add_child(r2)
@@ -310,7 +318,43 @@ func _mono() -> Font:
 func _zero_pitch() -> void:
 	_pitch.set_value_no_signal(0.0)
 	_pitch_lbl.text = "Pitch offset +0.0°"
-	_apply_mount(_height.value, 0.0)
+	_apply_mount(_cur_height(), 0.0)
+
+
+func _cur_height() -> float:
+	return _last.cam_height if _last and _last.has_calib else _height.value
+
+
+func _cur_pitch() -> float:
+	return _last.pitch_offset_deg if _last and _last.has_calib else _pitch.value
+
+
+func _back_to_auto() -> void:
+	var pl := source.plugin()
+	if pl == null:
+		source.log_event("calib: live camera only")
+		return
+	pl.setAutoCalibration(true, true)
+	source.log_event("calib: self-calibration on for height and tilt")
+
+
+func _update_auto() -> void:
+	var pl := source.plugin()
+	if pl == null or not source.live:
+		_auto.text = "auto: live camera only"
+		return
+	var j = JSON.parse_string(str(pl.getAutoCalibration()))
+	if not (j is Dictionary):
+		_auto.text = "auto: starting..."
+		return
+	var st := "LEARNING" if int(j.get("fits", 0)) == 0 else "ACTIVE"
+	if not bool(j.get("autoHeight", true)) and not bool(j.get("autoPitch", true)):
+		st = "OFF (manual)"
+	_auto.text = "auto: %s · height %.2f m ±%.2f %s · tilt %+.1f° ±%.1f %s\n%d car samples this run · %d refits · evidence %.0f%s" % [
+		st, float(j.get("height", 0)), float(j.get("heightSigma", 0)), "" if bool(j.get("autoHeight", true)) else "(manual, locked)",
+		float(j.get("pitchOffsetDeg", 0)), float(j.get("pitchSigmaDeg", 0)), "" if bool(j.get("autoPitch", true)) else "(manual, locked)",
+		int(j.get("samples", 0)), int(j.get("fits", 0)), float(j.get("evidence", 0)),
+		" · fit spread %.0f%%" % float(j.get("residualPct")) if float(j.get("residualPct", -1)) >= 0 else ""]
 
 
 func _use_size_height() -> void:
@@ -318,7 +362,7 @@ func _use_size_height() -> void:
 		source.log_event("calib: need 3+ vehicles in view (and a height-type error) for a size-prior height")
 		return
 	_height.set_value_no_signal(_suggest_h)
-	_apply_mount(_suggest_h, _pitch.value)
+	_apply_mount(_suggest_h, _cur_pitch())
 
 
 func _log_calibration() -> void:
@@ -379,6 +423,7 @@ func _lead_z() -> float:
 
 func _update_calibration(s: PerceptionFrame) -> void:
 	if s == null or not s.has_calib:
+		_auto.text = "auto: live camera only" if not source.live else "auto: waiting for camera..."
 		if source.live:
 			_calib.text = "waiting for frames from the camera..."
 		else:
@@ -386,11 +431,17 @@ func _update_calibration(s: PerceptionFrame) -> void:
 		_ztable.text = ""
 		_suggest_h = NAN
 		return
-	if not _calib_synced:
-		_calib_synced = true
+	_auto_t -= 0.2
+	if _auto_t <= 0.0:
+		_auto_t = 1.0
+		_update_auto()
+	# follow self-calibration unless the user is editing
+	if not _calib_synced or not _height.get_line_edit().has_focus():
 		_height.set_value_no_signal(s.cam_height)
+	if not _calib_synced or not _pitch.has_focus():
 		_pitch.set_value_no_signal(s.pitch_offset_deg)
 		_pitch_lbl.text = "Pitch offset %+.1f°" % s.pitch_offset_deg
+	_calib_synced = true
 	var src := "?"
 	if s.focal_source >= 0:
 		src = ["GUESS (no lens data, distances may be off)", "lens specs", "factory intrinsics"][clampi(s.focal_source, 0, 2)]

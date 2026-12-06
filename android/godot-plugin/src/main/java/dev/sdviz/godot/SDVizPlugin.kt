@@ -77,7 +77,11 @@ class SDVizPlugin(godot: Godot) : GodotPlugin(godot) {
     @UsedByGodot
     fun setMount(camHeight: Float, pitchOffsetDeg: Float, lateralOffset: Float) {
         val p = perception ?: return
-        p.calibration = p.calibration.copy(camHeight = camHeight, pitchOffsetDeg = pitchOffsetDeg, lateralOffset = lateralOffset)
+        val c = p.calibration
+        // whatever the user changed by hand stops being self-calibrated (DEBUG > "Back to auto" undoes it)
+        p.calibration = c.copy(camHeight = camHeight, pitchOffsetDeg = pitchOffsetDeg, lateralOffset = lateralOffset,
+            autoHeight = c.autoHeight && kotlin.math.abs(camHeight - c.camHeight) < 0.005f,
+            autoPitch = c.autoPitch && kotlin.math.abs(pitchOffsetDeg - c.pitchOffsetDeg) < 0.05f)
     }
 
     /**
@@ -87,6 +91,14 @@ class SDVizPlugin(godot: Godot) : GodotPlugin(godot) {
      */
     @UsedByGodot
     fun calibrateDistance(distance: Float): Float = perception?.calibrateDistance(distance) ?: Float.NaN
+
+    /** Self-calibration status as JSON (height, pitch offset, uncertainties, samples, auto flags). */
+    @UsedByGodot
+    fun getAutoCalibration(): String = perception?.autoStatus() ?: ""
+
+    /** Turn self-calibration back on for height and/or pitch after a manual setting. */
+    @UsedByGodot
+    fun setAutoCalibration(height: Boolean, pitch: Boolean) { perception?.setAuto(height, pitch) }
 
     /** Current calibration as JSON (focal, principal point, height, pitch offset, focal source). */
     @UsedByGodot

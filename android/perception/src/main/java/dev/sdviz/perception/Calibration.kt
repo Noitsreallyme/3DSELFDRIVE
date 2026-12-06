@@ -32,6 +32,11 @@ data class Calibration(
     val camToBumper: Float = 1.9f,
     /** where fx/fy came from: 0 = default guess, 1 = lens specs (focal / sensor size), 2 = factory intrinsics */
     val focalSource: Int = 0,
+    /** self-calibration (AutoCalib) may adjust height / pitch offset; a manual setting turns it off */
+    val autoHeight: Boolean = true,
+    val autoPitch: Boolean = true,
+    /** samples of evidence behind the auto values (so a restart continues where it left off) */
+    val autoEvidence: Float = 0f,
 ) {
     fun scaledTo(w: Int, h: Int): Calibration {
         val sx = w / refW.toFloat()
@@ -43,6 +48,7 @@ data class Calibration(
         put("refW", refW); put("refH", refH); put("fx", fx); put("fy", fy); put("cx", cx); put("cy", cy)
         put("camHeight", camHeight); put("pitchOffsetDeg", pitchOffsetDeg)
         put("lateralOffset", lateralOffset); put("camToBumper", camToBumper); put("focalSource", focalSource)
+        put("autoHeight", autoHeight); put("autoPitch", autoPitch); put("autoEvidence", autoEvidence)
     }.toString(2)
 
     companion object {
@@ -58,6 +64,7 @@ data class Calibration(
                 f("camHeight", d.camHeight), f("pitchOffsetDeg", d.pitchOffsetDeg),
                 f("lateralOffset", d.lateralOffset), f("camToBumper", d.camToBumper),
                 j.optInt("focalSource", 0),
+                j.optBoolean("autoHeight", true), j.optBoolean("autoPitch", true), f("autoEvidence", 0f),
             )
         }
 

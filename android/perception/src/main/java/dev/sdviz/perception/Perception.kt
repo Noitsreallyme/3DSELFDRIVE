@@ -113,8 +113,38 @@ class Perception(
 ) {
     val detector = Detector(ctx.assets, useGpu = true)
     val names get() = detector.names
-    var calibration: Calibration = Calibration.load(ctx)
-        set(v) { field = v; Calibration.save(ctx, v) }
+    @Volatile private var cal0: Calibration = Calibration.load(ctx)
+    /** Setting it (manual tools) saves it and restarts self-calibration from those values. */
+    var calibration: Calibration
+        get() = cal0
+        set(v) { cal0 = v; Calibration.save(ctx, v); auto.reset(v.camHeight, v.pitchOffsetDeg) }
+
+    /** Self-calibration from app start: camera height + pitch offset from the cars we see. */
+    private val auto = calibration.let { AutoCalib(it.camHeight, it.pitchOffsetDeg, it.autoEvidence) }
+    private var autoSavedT = 0.0
+
+    /** Self-calibration status for the debug menu (JSON). */
+    fun autoStatus(): String = org.json.JSONObject().apply {
+        val c = calibration
+        put("autoHeight", c.autoHeight); put("autoPitch", c.autoPitch)
+        put("height", auto.height.toDouble()); put("heightSigma", auto.heightSigma.toDouble())
+        put("pitchOffsetDeg", auto.offsetDeg.toDouble())
+        put("pitchSigmaDeg", Math.toDegrees(auto.offsetSigmaRad.toDouble()))
+        put("samples", auto.samples); put("fits", auto.fits); put("evidence", auto.evidence.toDouble())
+        put("residualPct", if (auto.lastResidualPct.isNaN()) -1.0 else auto.lastResidualPct.toDouble())
+        put("focalSource", c.focalSource)
+    }.toString()
+
+    /** Turn self-calibration back on (after a manual setting). */
+    fun setAuto(height: Boolean, pitch: Boolean) {
+        calibration = calibration.copy(autoHeight = height, autoPitch = pitch)
+    }
+
+    /** Lane-model hook: horizon row (pixels in the analysis frame) from the lane vanishing point. */
+    fun observeHorizon(yPx: Float, frameW: Int, frameH: Int) {
+        val c = calibration.scaledTo(frameW, frameH)
+        auto.observeHorizon(yPx, c.cy, c.fy, lastGravityPitch)
+    }
 
     private val tracker = Tracker(group = { c -> if (names[c].startsWith("tl_")) -1 else c })
     private val lift = Lift(names)
@@ -195,7 +225,7 @@ class Perception(
         val (bottomY, cal) = lastLead ?: return Float.NaN
         val off = Calibration.pitchOffsetForDistance(cal, bottomY, lastGravityPitch, distanceM)
         if (off.isNaN() || kotlin.math.abs(off) > 15f) return Float.NaN
-        calibration = calibration.copy(pitchOffsetDeg = off)
+        calibration = calibration.copy(pitchOffsetDeg = off, autoPitch = false)
         return off
     }
 
@@ -225,6 +255,7 @@ class Perception(
                 Pair(t, p)
             }
             smooth.keys.retainAll(alive)
+            selfCalibrate(tSec, tracks, cal, fw, fh, roll)
             // our speed from parked things (fallback when there is no GPS), then predict everyone's motion
             odometry.observeStatic(tSec, placed.filter { (t, _) -> names[t.cls].let { n -> n.startsWith("tl_") || n == "stop_sign" || n == "cone" } }
                 .map { (t, p) -> Pair(t.id, p[2]) })
@@ -268,6 +299,31 @@ class Perception(
         } finally {
             image.close()
         }
+    }
+
+    /** Feed whole, confident cars to AutoCalib; apply + persist its answer for the parameters still on auto. */
+    private fun selfCalibrate(tSec: Double, tracks: List<Track>, cal: Calibration, fw: Int, fh: Int, roll: Float) {
+        if (!horizon.valid) return
+        val c0 = calibration
+        if (!c0.autoHeight && !c0.autoPitch) return
+        val g = horizon.pitchRad
+        for (t in tracks) {
+            if (names[t.cls] != "car" || !t.confirmed) continue
+            if (!AutoCalib.boxOk(t.x1, t.y1, t.x2, t.y2, t.score, fw, fh, roll)) continue
+            val cxp = (t.x1 + t.x2) / 2
+            val rc = lift.ray(cxp, (t.y1 + t.y2) / 2, cal, g, roll)
+            val zs = cal.fy * AutoCalib.CAR_H / (t.y2 - t.y1) * rc[2]
+            val rb = lift.ray(cxp, t.y2, cal, g, roll)
+            auto.observeCar(tSec, t.id, kotlin.math.atan(-rb[1] / rb[2]), zs, rc[0] / rc[2] * zs)
+        }
+        if (!auto.maybeFit(tSec)) return
+        // only the parameters still on auto change; save at most every 20 s (it's a small file)
+        val c = c0.copy(
+            camHeight = if (c0.autoHeight) auto.height else c0.camHeight,
+            pitchOffsetDeg = if (c0.autoPitch) auto.offsetDeg else c0.pitchOffsetDeg,
+            autoEvidence = auto.evidence)
+        if (tSec - autoSavedT > 20.0) { autoSavedT = tSec; Calibration.save(ctx, c) }
+        cal0 = c // not the setter: that would restart AutoCalib from its own answer
     }
 
     private fun autoPickBackend(ms: Float) {
