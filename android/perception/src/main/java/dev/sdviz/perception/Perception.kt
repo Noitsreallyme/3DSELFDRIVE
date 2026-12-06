@@ -61,19 +61,24 @@ data class SceneState(
      *  camera height (m), pitch offset (deg), focal source (0 guess, 1 lens specs, 2 factory intrinsics) */
     val horizonY: Float = Float.NaN, val pitchTotalDeg: Float = 0f, val focalPx: Float = 0f,
     val camHeight: Float = 0f, val pitchOffsetDeg: Float = 0f, val focalSource: Int = 0,
+    /** lane model present on this phone, and what it currently sees (null = nothing / not run) */
+    val lanesAvailable: Boolean = false, val lanes: LaneState? = null,
 ) {
     /**
-     * Flat packing for the Godot bridge (one PackedFloat32Array per frame), version 5:
-     * header (37): [5, timeMs/1000, inferMs, gpu, fps, pitchDeg, rollDeg, n, speed, predAde, predFde, predN,
+     * Flat packing for the Godot bridge (one PackedFloat32Array per frame), version 6:
+     * header (82): [6, timeMs/1000, inferMs, gpu, fps, pitchDeg, rollDeg, n, speed, predAde, predFde, predN,
      *               camState, camReason, 6 x (egoX, egoZ) (NaN = unknown), learnedKm, egoErr, egoErrPhysics,
-     *               recording, horizonY, pitchTotalDeg, focalPx, camHeight, pitchOffsetDeg, focalSource, frameW/frameH]
+     *               recording, horizonY, pitchTotalDeg, focalPx, camHeight, pitchOffsetDeg, focalSource, frameW/frameH,
+     *               lanesAvailable, 6 slots x (conf (0 = not seen), type, a, b, c, zNear, zFar), stopLineZ, crosswalkZ]
+     *               lane slot: x(z) = a + b z + c z^2 in the ego frame (m); slots 0 left-left, 1 ego-left,
+     *               2 ego-right, 3 right-right, 4 left edge, 5 right edge; NaN z = none
      * then n x 29: id, cls, x, y, z, length, width, height, score, vx, vz, 6 x (px, pz)  (NaN = no prediction),
      *              zPlane, zSize, box x1, y1, x2, y2 (0..1 of the frame)
      * Must match godot/scripts/perception_frame.gd.
      */
     fun pack(): FloatArray {
         val out = FloatArray(HEADER + objects.size * STRIDE)
-        out[0] = 5f; out[1] = (timeMs % 10_000_000L) / 1000f; out[2] = inferMs; out[3] = if (gpu) 1f else 0f
+        out[0] = 6f; out[1] = (timeMs % 10_000_000L) / 1000f; out[2] = inferMs; out[3] = if (gpu) 1f else 0f
         out[4] = fps; out[5] = pitchDeg; out[6] = rollDeg; out[7] = objects.size.toFloat()
         out[8] = speedMps; out[9] = predAde; out[10] = predFde; out[11] = predN.toFloat()
         out[12] = camState.toFloat(); out[13] = camReason.toFloat()
@@ -81,6 +86,14 @@ data class SceneState(
         out[26] = learnedKm; out[27] = egoErr; out[28] = egoErrPhysics; out[29] = if (recording) 1f else 0f
         out[30] = horizonY; out[31] = pitchTotalDeg; out[32] = focalPx; out[33] = camHeight; out[34] = pitchOffsetDeg
         out[35] = focalSource.toFloat(); out[36] = if (frameH > 0) frameW / frameH.toFloat() else 16f / 9f
+        out[37] = if (lanesAvailable) 1f else 0f
+        lanes?.lines?.forEach { l ->
+            if (l.slot !in 0..5) return@forEach
+            val b = 38 + 7 * l.slot
+            out[b] = l.conf.coerceAtLeast(0.01f); out[b + 1] = l.type.toFloat()
+            out[b + 2] = l.a; out[b + 3] = l.b; out[b + 4] = l.c; out[b + 5] = l.zNear; out[b + 6] = l.zFar
+        }
+        out[80] = lanes?.stopZ ?: Float.NaN; out[81] = lanes?.crossZ ?: Float.NaN
         objects.forEachIndexed { i, o ->
             val b = HEADER + i * STRIDE
             out[b] = o.id.toFloat(); out[b + 1] = o.cls.toFloat()
@@ -96,7 +109,7 @@ data class SceneState(
         return out
     }
 
-    companion object { const val HEADER = 37; const val STRIDE = 29 }
+    companion object { const val HEADER = 82; const val STRIDE = 29 }
 }
 
 /**
@@ -148,6 +161,14 @@ class Perception(
 
     private val tracker = Tracker(group = { c -> if (names[c].startsWith("tl_")) -1 else c })
     private val lift = Lift(names)
+    /** Our lane model (optional asset). Lines are drawn only while it sees them. */
+    private val laneDet = try { LaneDetector(ctx.assets) } catch (e: Throwable) { null }
+    private val laneTracker = LaneTracker()
+    private var laneState: LaneState? = null
+    private var laneTick = 0
+    private var lastYaw = 0.0
+    private var lastYawT = 0.0
+    var lanesEnabled = true
     private val horizon = Horizon(ctx) { displayRotation() }
     private val odometry = Odometry(ctx)
     private val health = CameraHealth(ctx)
@@ -256,6 +277,25 @@ class Perception(
             }
             smooth.keys.retainAll(alive)
             selfCalibrate(tSec, tracks, cal, fw, fh, roll)
+            // lanes: every 2nd frame (the tracker holds them in between)
+            val ld = laneDet
+            if (lanesEnabled && ld != null && ld.available && (laneTick++ % 2 == 0)) {
+                val raw = ld.run(plane.buffer, image.width, image.height, plane.rowStride, rot, fw, fh)
+                if (raw != null) {
+                    val vy = LaneDecode.vanishY(raw, fw, fh)
+                    laneState = laneTracker.update(raw, { x, y ->
+                        val r = lift.ray(x, y, cal, pitch, roll)
+                        if (r[1] < -1e-3f) floatArrayOf(r[0] / -r[1] * cal.camHeight + cal.lateralOffset, r[2] / -r[1] * cal.camHeight)
+                        else null
+                    }, vy, fw / 2f)
+                    // straight, steady driving: the lane vanishing point is the true horizon -> tilt
+                    val yaw = if (horizon.hasGyro) horizon.yawRad else 0.0
+                    val yawRate = if (tSec - lastYawT in 0.01..1.0) kotlin.math.abs((yaw - lastYaw) / (tSec - lastYawT)) else 1.0
+                    lastYaw = yaw; lastYawT = tSec
+                    if (!vy.isNaN() && odometry.speed > 5f && yawRate < 0.03 && horizon.valid && calibration.autoPitch)
+                        auto.observeHorizon(vy, cal.cy, cal.fy, horizon.pitchRad)
+                }
+            }
             // our speed from parked things (fallback when there is no GPS), then predict everyone's motion
             odometry.observeStatic(tSec, placed.filter { (t, _) -> names[t.cls].let { n -> n.startsWith("tl_") || n == "stop_sign" || n == "cone" } }
                 .map { (t, p) -> Pair(t.id, p[2]) })
@@ -290,7 +330,8 @@ class Perception(
                 egoOut?.path, (ego.metersLearned / 1000).toFloat(), ego.errLearned.toFloat(), ego.errPhysics.toFloat(),
                 recorder.recording, odometry.fix,
                 (cal.cy - cal.fy * kotlin.math.tan(pitch)) / fh, Math.toDegrees(pitch.toDouble()).toFloat(), cal.fx,
-                cal.camHeight, cal.pitchOffsetDeg, cal.focalSource)
+                cal.camHeight, cal.pitchOffsetDeg, cal.focalSource,
+                laneDet?.available == true && lanesEnabled, if (lanesEnabled) laneState else null)
             lastLead = objs.filter { names[it.cls] in setOf("car", "truck", "bus") && kotlin.math.abs(it.x) < 1.6f }
                 .minByOrNull { it.z }?.let { Pair(it.by2, cal) }
             lastGravityPitch = if (horizon.valid) horizon.pitchRad else 0f

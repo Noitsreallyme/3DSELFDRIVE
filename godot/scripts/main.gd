@@ -15,6 +15,7 @@ var source: PerceptionSource
 var hud: Hud
 var debug: DebugPanel
 var road: Road
+var lanes: LaneLines
 var ribbon: PathRibbon
 var ego: Node3D
 var _ego_wheels: Array = []
@@ -69,6 +70,8 @@ func _build_world() -> void:
 
 	road = Road.new()
 	add_child(road)
+	lanes = LaneLines.new()
+	add_child(lanes)
 
 	ego = (load("res://models/EgoCar.glb") as PackedScene).instantiate()
 	ego.rotation.y = PI  # model faces +Z, we drive toward -Z
@@ -110,6 +113,16 @@ func _on_state(s: PerceptionFrame) -> void:
 		debug.on_state(s)
 	var now := Time.get_ticks_msec() / 1000.0
 	_update_speed(s, now)
+	# Live: draw only the lane lines the model sees (none if it sees none / isn't installed).
+	# Demo replay: the fixed road layout.
+	road.set_fixed_markings(not source.live)
+	if source.live:
+		lanes.set_frame(s)
+	else:
+		lanes.clear()
+	var ids_now := {}
+	for o in s.objects:
+		ids_now[int(o["id"])] = true
 	for o in s.objects:
 		var id: int = o["id"]
 		var cls: String = o["cls"]
@@ -117,6 +130,15 @@ func _on_state(s: PerceptionFrame) -> void:
 		if not cls.begins_with("tl_"):
 			p.y = 0.0  # models have their origin on the ground; only light heads float
 		var a: Actor = _actors.get(id)
+		if a == null:
+			a = _adopt(id, cls, p, now, ids_now)
+		elif Actor.family(a.cls) != Actor.family(cls):
+			# class flicker (car <-> truck): keep the model unless it holds for 6 frames
+			a.cls_mismatch += 1
+			if a.cls_mismatch < 6:
+				cls = a.cls
+		else:
+			a.cls_mismatch = 0
 		if a == null or Actor.family(a.cls) != Actor.family(cls):
 			if a:
 				a.queue_free()
@@ -128,6 +150,27 @@ func _on_state(s: PerceptionFrame) -> void:
 	_alerts(s, now)
 	if not source.live or source.seconds_since_frame() < 1.5:
 		hud.set_camera(s.cam_state, s.cam_reason)
+
+
+## A new track id right where an actor of the same kind just lost its track is the same object
+## (tracker id switch): keep that actor instead of popping a new one in.
+func _adopt(id: int, cls: String, p: Vector3, now: float, ids_now: Dictionary) -> Actor:
+	var best: Actor = null
+	var best_d := 1e9
+	for oid in _actors:
+		var o: Actor = _actors[oid]
+		if ids_now.has(oid) or Actor.family(o.cls) != Actor.family(cls) or now - o.last_seen > 1.0:
+			continue
+		var d := Vector2(o.target.x - p.x, o.target.z - p.z).length()
+		if d < 1.5 + 0.06 * absf(p.z) and d < best_d:
+			best = o
+			best_d = d
+	if best == null:
+		return null
+	_actors.erase(best.track_id)
+	best.track_id = id
+	_actors[id] = best
+	return best
 
 
 ## Ego speed: when we drive, stationary things (lights, signs, cones) approach at our speed.
@@ -189,6 +232,7 @@ func _process(delta: float) -> void:
 	var v := 0.0 if paused else maxf(_speed, 0.0)
 	var dz := v * delta
 	road.scroll(dz)
+	lanes.tick(delta, dz)
 	for w in _ego_wheels:
 		(w as Node3D).rotate_object_local(Vector3.RIGHT, dz / 0.36)
 

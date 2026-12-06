@@ -28,8 +28,14 @@ var _appear := 0.0
 var _tl_state := ""
 var _yaw_goal := NAN
 var _prev_t := -1.0
-var _prev_pos := Vector3.ZERO
-var _vel := Vector3.ZERO        # over-ground velocity estimate (Godot space), smoothed
+var _filt := Vector3.ZERO       # filtered position (Godot space)
+var _odo := 0.0                 # how far we have driven since this actor appeared (m)
+var _hist: Array = []           # [[t, over-ground position]] for the last ~2 s
+var _move_votes := 0
+var _moving := false
+var _flip_votes := 0
+var cls_mismatch := 0           # frames in a row the detector called it another family
+const MOVERS := ["car", "truck", "bus", "motorcycle", "bicycle", "person"]
 
 
 static func family(c: String) -> String:
@@ -89,27 +95,73 @@ func _primitive(fam: String) -> Node3D:
 
 
 ## pos is in Godot space already. t: frame time (s); ego_speed: ours in m/s (< 0 unknown).
-## When our speed is known, the model turns to face its direction of travel over the ground
-## (oncoming traffic, crossing cars, people walking), from its observed motion only.
+## Position: a noise-aware filter (small jitter is smoothed hard, real motion passes quickly).
+## Heading: vehicles face our direction of travel by default and only turn to face where they are
+## actually going once they have moved over the ground clearly more than the distance noise, for
+## several updates in a row. A reversal (oncoming) needs ~1.5 s of consistent motion. A parked
+## car therefore never spins or flips, however much its distance estimate wobbles.
 func set_observation(pos: Vector3, c: String, now: float, t := -1.0, ego_speed := -1.0) -> void:
-	target = pos
 	last_seen = now
 	if family(c) == "tl":
 		set_light_state(c)
-	if _appear == 0.0:
+	var dist := absf(pos.z)
+	if _appear == 0.0 or _prev_t < 0.0:
+		_filt = pos
 		position = pos  # first sighting: no slide-in from the origin
-	if t >= 0.0 and _prev_t >= 0.0 and ego_speed >= 0.0:
+	else:
+		# per-axis noise: depth wobbles ~3-4 % of distance, lateral far less
+		var sz := 0.15 + 0.035 * dist
+		var sx := 0.08 + 0.01 * dist
+		var d := pos - _filt
+		_filt.z += d.z * (0.12 if absf(d.z) < 2.0 * sz else 0.45)
+		_filt.x += d.x * (0.2 if absf(d.x) < 2.0 * sx else 0.5)
+		_filt.y = pos.y
+	target = _filt
+	if t >= 0.0 and _prev_t >= 0.0:
 		var dt := t - _prev_t
-		if dt > 0.03 and dt < 0.5:
-			# relative motion + ours (we drive toward -Z)
-			var v := (pos - _prev_pos) / dt + Vector3(0, 0, -ego_speed)
-			v.y = 0.0
-			_vel = _vel.lerp(v, 0.15)
-			var moving := 0.8 if family(c) == "person" else 2.5
-			if family(c) in ["car", "truck", "bus", "motorcycle", "bicycle", "person"] and _vel.length() > moving:
-				_yaw_goal = atan2(_vel.x, _vel.z)
+		if dt > 0.0 and dt < 0.5 and ego_speed >= 0.0:
+			_odo += ego_speed * dt
+		elif dt >= 0.5 or dt < 0.0:
+			_hist.clear()  # gap or replay restart: start over
 	_prev_t = t
-	_prev_pos = pos
+	if t < 0.0 or ego_speed < 0.0 or not (family(c) in MOVERS):
+		return
+	# over-ground position (undo our own motion: we drive toward -Z)
+	var w := Vector3(_filt.x, 0.0, _filt.z - _odo)
+	_hist.append([t, w])
+	while _hist.size() > 2 and t - float(_hist[0][0]) > 2.0:
+		_hist.pop_front()
+	var old: Array = _hist[0]
+	var span := t - float(old[0])
+	if span < 1.0:
+		return
+	var disp: Vector3 = w - (old[1] as Vector3)
+	var person := family(c) == "person"
+	var thr := (0.5 + 0.04 * dist) if person else (1.2 + 0.08 * dist)
+	var vmin := 0.6 if person else 1.8
+	var moving_now := disp.length() > thr and disp.length() / span > vmin
+	_move_votes = clampi(_move_votes + (1 if moving_now else -1), 0, 6)
+	if _move_votes >= 3:
+		_moving = true
+	elif _move_votes == 0:
+		_moving = false
+	if not _moving or not moving_now:
+		_flip_votes = 0
+		return  # hold the current heading
+	var cand := atan2(disp.x, disp.z)
+	var cur := PI if is_nan(_yaw_goal) else _yaw_goal
+	if absf(angle_difference(cur, cand)) > deg_to_rad(100.0):
+		# a reversal: only after it has been consistent for a while
+		# (~15 updates in a row at 10-20 Hz, each already above the noise threshold)
+		# and clearly beyond what an error in our own speed could fake
+		if disp.length() < 2.0 * thr:
+			_flip_votes = 0
+			return
+		_flip_votes += 1
+		if _flip_votes < 15:
+			return
+	_flip_votes = 0
+	_yaw_goal = cur + angle_difference(cur, cand) * 0.5
 
 
 func set_light_state(c: String) -> void:
@@ -133,7 +185,7 @@ func tick(delta: float, now: float, scroll: float) -> bool:
 	var k := 1.0 - exp(-delta * 8.0)
 	position = position.lerp(target, k)
 	if _model and not is_nan(_yaw_goal):
-		_model.rotation.y = lerp_angle(_model.rotation.y, _yaw_goal, 1.0 - exp(-delta * 4.0))
+		_model.rotation.y = lerp_angle(_model.rotation.y, _yaw_goal, 1.0 - exp(-delta * 1.5))
 	var age := now - last_seen
 	if age < GRACE_S:
 		_appear = min(1.0, _appear + delta * 5.0)

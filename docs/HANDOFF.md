@@ -54,7 +54,9 @@ Product rules the owner set (keep them):
   fine-tune on the owner's own footage.
 - **SDLane v2** (lanes): row-anchor model with 6 slots (4 lane lines + left/right curb), 7 line types + none
   (solid/dashed white, solid/dashed/double yellow, double white, ...), plus a cross head for stop line /
-  crosswalk ((R+1)×2 outputs). Trained, exported by `export/export_lanes.py`, **not yet wired into the phone app**.
+  crosswalk ((R+1)×2 outputs). Trained (finished), exported by `export/export_lanes.py` to
+  `deploy_lanes/sdlane-int8.ncnn.*` + `sdlane.json`; runs on the phone every 2nd frame (optional asset:
+  without it no lines are drawn).
 - Precision: INT8 hurt traffic-light classes at epoch 7 (tl_green 0.364 → 0.314), so the demo ships **fp32**.
   Re-run `export/check_quant.py` on newer checkpoints before switching to INT8.
 
@@ -74,8 +76,64 @@ Product rules the owner set (keep them):
 - Export a checkpoint for the phone:
   `python export/export.py runs/stageA/best.pt --out deploy --imgsz 320` → copy `deploy/sdnet.ncnn.param`,
   `sdnet.ncnn.bin`, `sdnet.json` into `android/models/`.
-- Current state (when this was written): both runs were training; the first demo APK used the epoch 7
-  checkpoint. Check `logs/det.log` for the current epoch/mAP and export the newest `best.pt`.
+- Current state (when this was written): lane training finished; detector still training; the first demo
+  APK used the epoch 7 detector checkpoint. Check `logs/det.log` for the current epoch/mAP and export the newest `best.pt`.
+
+## 4b. Pod how-to: check progress, pull checkpoints, export, keep training
+
+All commands run from the Mac (which holds the SSH key). Set once per terminal (fill in from the
+RunPod console, "Connect" > "SSH over exposed TCP"):
+```bash
+POD="-p <PORT> root@<POD_IP>"            # e.g. what the private handoff copy lists
+```
+
+**Check progress**
+```bash
+ssh $POD 'cd /workspace/sdviz && tail -n 30 logs/det.log; tail -n 30 logs/lanes.log; nvidia-smi --query-gpu=utilization.gpu,memory.used --format=csv'
+ssh $POD 'cd /workspace/sdviz && grep -iE "epoch|map|val" logs/det.log | tail -n 20'      # detector scores per eval (every 5 epochs)
+ssh $POD 'cd /workspace/sdviz && ls -la runs/stageA runs/lanes'                           # checkpoints + times
+ssh $POD 'pgrep -af "train/train"'                                                         # is it still running?
+```
+
+**Export on the pod and pull the phone files** (fp32 detector; the lane model ships INT8 with fp32 heads)
+```bash
+ssh $POD 'cd /workspace/sdviz && python export/export.py runs/stageA/best.pt --out deploy --imgsz 320'
+mkdir -p android/models
+scp -P <PORT> root@<POD_IP>:/workspace/sdviz/deploy/{sdnet.ncnn.param,sdnet.ncnn.bin,sdnet.json} android/models/
+scp -P <PORT> root@<POD_IP>:/workspace/sdviz/deploy_lanes/{sdlane-int8.ncnn.param,sdlane-int8.ncnn.bin,sdlane.json} android/models/
+rm -f android/models/sdnet-int8.ncnn.*      # Detector.kt prefers INT8 if present; we ship fp32 for now
+```
+Use `best.pt` (highest validation score) normally; `last.pt` is the newest epoch. To try INT8 for the
+detector: `bash export/quantize.sh deploy` then `python export/check_quant.py deploy --list /workspace/data/ds_public/val.txt --n 1000`
+and only ship it if no class drops noticeably (traffic lights did at epoch 7).
+
+**Pull the raw checkpoints too** (backup, or to evaluate on the Mac)
+```bash
+mkdir -p ckpt && scp -P <PORT> root@<POD_IP>:/workspace/sdviz/runs/stageA/{best,last}.pt ckpt/
+scp -P <PORT> root@<POD_IP>:/workspace/sdviz/runs/lanes/{best,last}.pt ckpt/lanes_ 2>/dev/null || true
+```
+(The network volume at /workspace survives pod stops; the container disk does not.)
+
+**Keep training / continue after a stop.** There is no optimizer-state resume; continue from our own
+weights with `--init` (still fully self-trained) and a lower learning rate:
+```bash
+ssh $POD 'cd /workspace/sdviz && git pull && setsid nohup python train/train.py --data /workspace/data/ds_public/data.yaml \
+  --init runs/stageA/last.pt --imgsz 320 --batch 96 --epochs 60 --lr 1e-3 --warmup 1 --out runs/stageA2 \
+  > logs/det2.log 2>&1 & echo started'
+# lanes, the same way:
+ssh $POD 'cd /workspace/sdviz && setsid nohup python train/train_lanes.py --list-dir /workspace/data/lanes \
+  --init runs/lanes/last.pt --epochs 30 --batch 64 --out runs/lanes2 > logs/lanes2.log 2>&1 & echo started'
+```
+Then export from `runs/stageA2/best.pt` (or `runs/lanes2/best.pt` with `export/export_lanes.py` +
+`export/quantize.sh deploy_lanes lanes`). Starting both fresh at once (detector + lanes, from random
+init) is `bash runpod/train_all.sh`; stop with `bash runpod/train_all.sh stop`.
+
+**Fine-tune on the owner's own drives (stage B).** The phone records drives (jsonl + 2 fps 640 px
+snapshots) to `Android/data/<package>/files/drives/`. Pull with `adb pull`, label with
+`data/autolabel.py` → CVAT, put under `/workspace/data/own`, then `bash runpod/pipeline.sh` runs stage B
+automatically.
+
+**Rebuild the APK with new models:** copy into `android/models/` as above, then section 6 below.
 
 ## 5. Data and licenses
 
@@ -103,7 +161,7 @@ Known gotchas:
 - File transfer limit of ~20 MiB between assistant sessions / project files: move models via git, the pod,
   or directly on the Mac rather than through chat attachments.
 - Godot↔Kotlin pack format must match: `SceneState.pack()` in Perception.kt and `perception_frame.gd`
-  (currently v5: header 37 floats, 29 per object). Bump both together.
+  (currently v6: header 82 floats incl. 6 lane slots, 29 per object). Bump both together.
 
 ## 7. Distance / calibration math
 

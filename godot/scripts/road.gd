@@ -2,8 +2,8 @@ class_name Road
 extends Node3D
 ## Stylized road built from the Blender kit: pale asphalt, dashed lane lines that
 ## scroll with ego speed, solid edge lines and curbs. Forward is -Z.
-## Until the lane model lands, lanes are drawn at a fixed layout around the ego lane:
-## one oncoming lane (double yellow), one lane each side of ours going our way.
+## The fixed layout below (one oncoming lane, one lane each side of ours) is only shown in the demo
+## replay; with the live camera only the lane model's detected lines are drawn (lane_lines.gd).
 
 const LANE_W := 3.7
 const LANES_LEFT := 2    # lanes to the left of ours (the outermost ONCOMING of them carry oncoming traffic)
@@ -14,6 +14,7 @@ const FAR_Z := -220.0
 const DASH_PERIOD := 12.0  # US: 3 m dash + 9 m gap
 
 var _dash_mm: MultiMeshInstance3D
+var _markings: Node3D
 var _offset := 0.0
 # Light theme: white paint vanishes on the pale road, so markings are drawn as soft grey lines.
 var _line_mat: StandardMaterial3D
@@ -53,6 +54,11 @@ func _ready() -> void:
 		mi.scale = Vector3(1, 1, length)
 		add_child(mi)
 
+	# painted markings (fixed layout): only for the demo replay. Live, the lane model's
+	# detections are drawn instead (lane_lines.gd), so we never show lines that aren't there.
+	_markings = Node3D.new()
+	add_child(_markings)
+
 	# solid white edge lines
 	var solid := _mesh_from("res://models/Lane_Solid_White.glb")
 	for x in [left_edge, right_edge]:
@@ -61,7 +67,7 @@ func _ready() -> void:
 		mi.material_override = _line_mat
 		mi.position = Vector3(x, 0, mid_z)
 		mi.scale = Vector3(1, 1, length)
-		add_child(mi)
+		_markings.add_child(mi)
 
 	# double yellow center line between our direction and the oncoming lanes
 	if ONCOMING > 0:
@@ -72,7 +78,7 @@ func _ready() -> void:
 			mi.material_override = _yellow_mat
 			mi.position = Vector3(cx + dx, 0.002, mid_z)
 			mi.scale = Vector3(1, 1, length)
-			add_child(mi)
+			_markings.add_child(mi)
 
 	# curbs: the kerb rises toward +X with the road edge at x = 0; rotate the left one 180 deg
 	var curb := _mesh_from("res://models/RoadEdge_Curb.glb")
@@ -83,7 +89,7 @@ func _ready() -> void:
 		mi.scale = Vector3(1, 1, length)
 		if side < 0:
 			mi.rotation.y = PI
-		add_child(mi)
+		_markings.add_child(mi)
 
 	# dashed lines between lanes: one MultiMesh, scrolled by moving its node
 	var dash := _mesh_from("res://models/Lane_Dash_White.glb")
@@ -105,7 +111,12 @@ func _ready() -> void:
 	_dash_mm = MultiMeshInstance3D.new()
 	_dash_mm.multimesh = mm
 	_dash_mm.material_override = _line_mat
-	add_child(_dash_mm)
+	_markings.add_child(_dash_mm)
+
+
+## Show/hide the fixed-layout markings (demo replay only; live mode draws detected lanes).
+func set_fixed_markings(on: bool) -> void:
+	_markings.visible = on
 
 
 ## Move markings toward the camera by `dz` meters (ego driving forward).

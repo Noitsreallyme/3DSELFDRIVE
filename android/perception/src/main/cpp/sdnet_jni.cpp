@@ -5,10 +5,13 @@
 #include <mutex>
 
 #include "gpu.h"
+#include "sdlane.h"
 #include "sdnet.h"
 
 static std::unique_ptr<SDNet> g_net;
 static std::mutex g_lock;
+static std::unique_ptr<SDLane> g_lane;
+static std::mutex g_lane_lock;
 
 extern "C" {
 
@@ -20,6 +23,10 @@ JNIEXPORT jint JNI_OnLoad(JavaVM*, void*) {
 JNIEXPORT void JNI_OnUnload(JavaVM*, void*) {
     std::lock_guard<std::mutex> l(g_lock);
     g_net.reset();
+    {
+        std::lock_guard<std::mutex> l2(g_lane_lock);
+        g_lane.reset();
+    }
     ncnn::destroy_gpu_instance();
 }
 
@@ -59,6 +66,35 @@ JNIEXPORT jfloatArray JNICALL Java_dev_sdviz_perception_Detector_nativeDetect(JN
     }
     jfloatArray arr = env->NewFloatArray((jsize)flat.size());
     env->SetFloatArrayRegion(arr, 0, (jsize)flat.size(), flat.data());
+    return arr;
+}
+
+JNIEXPORT jboolean JNICALL Java_dev_sdviz_perception_LaneDetector_nativeLoad(JNIEnv* env, jobject, jobject assets,
+                                                                        jstring param, jstring bin, jint w, jint h,
+                                                                        jboolean gpu, jint threads) {
+    AAssetManager* mgr = AAssetManager_fromJava(env, assets);
+    const char* p = env->GetStringUTFChars(param, nullptr);
+    const char* b = env->GetStringUTFChars(bin, nullptr);
+    std::lock_guard<std::mutex> l(g_lane_lock);
+    g_lane = std::make_unique<SDLane>();
+    bool ok = g_lane->load(mgr, p, b, w, h, gpu, threads);
+    env->ReleaseStringUTFChars(param, p);
+    env->ReleaseStringUTFChars(bin, b);
+    if (!ok) g_lane.reset();
+    return ok;
+}
+
+// Returns [inferMs, out0...] (softmaxed lane probabilities, layout in sdlane.json), or empty on error.
+JNIEXPORT jfloatArray JNICALL Java_dev_sdviz_perception_LaneDetector_nativeRun(JNIEnv* env, jobject, jobject rgbaBuffer,
+                                                                         jint w, jint h, jint rowStride, jint rotation) {
+    std::lock_guard<std::mutex> l(g_lane_lock);
+    if (!g_lane) return env->NewFloatArray(0);
+    auto* px = static_cast<unsigned char*>(env->GetDirectBufferAddress(rgbaBuffer));
+    if (!px) return env->NewFloatArray(0);
+    std::vector<float> v = g_lane->run(px, w, h, rowStride, rotation);
+    v.insert(v.begin(), g_lane->lastInferMs());
+    jfloatArray arr = env->NewFloatArray((jsize)v.size());
+    env->SetFloatArrayRegion(arr, 0, (jsize)v.size(), v.data());
     return arr;
 }
 

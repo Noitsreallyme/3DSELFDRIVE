@@ -9,7 +9,8 @@ const HEADER_V2 := 12
 const HEADER_V3 := 14
 const HEADER_V4 := 30
 const STRIDE_V4 := 23
-const HEADER := 37  # must match SceneState.HEADER / STRIDE in android/perception/.../Perception.kt
+const HEADER_V5 := 37
+const HEADER := 82  # must match SceneState.HEADER / STRIDE in android/perception/.../Perception.kt
 const STRIDE := 29
 const PRED_N := 6   # predicted points per object, at 0.5, 1.0 ... 3.0 s
 
@@ -41,6 +42,15 @@ var pitch_offset_deg := 0.0
 var focal_source := -1     ## 0 guess, 1 lens specs, 2 factory intrinsics, -1 unknown
 var aspect := 16.0 / 9.0   ## frame width / height
 var has_calib := false
+## lanes (v6, live only): what the lane model sees right now. Nothing here = draw no lines.
+var lanes_available := false
+## Array of Dictionary {slot:int (0 left-left, 1 ego-left, 2 ego-right, 3 right-right, 4 left edge,
+##   5 right edge), type:int (LANE_TYPES), conf:float, a, b, c: x(z) = a + b z + c z^2 (m, ego frame),
+##   z_near, z_far}
+var lanes: Array = []
+var stop_z := NAN    ## stop line ahead (m) or NAN
+var cross_z := NAN   ## crosswalk ahead (m) or NAN
+const LANE_TYPES := ["solid_white", "dashed_white", "double_white", "solid_yellow", "dashed_yellow", "double_yellow", "other"]
 ## Array of Dictionary: {id:int, cls:String, pos:Vector3 (ego frame), score:float,
 ##   pred: PackedVector2Array of (x, z) ego frame at 0.5..3 s (empty = no prediction yet),
 ##   v5 only: z_plane (distance from the box bottom on the road), z_size (distance from the
@@ -59,7 +69,7 @@ static func from_packed(a: PackedFloat32Array, names: PackedStringArray) -> Perc
 		return null
 	var v2 := int(a[0]) >= 2
 	var ver := int(a[0])
-	var header := HEADER if ver >= 5 else (HEADER_V4 if ver == 4 else (HEADER_V3 if ver == 3 else (HEADER_V2 if v2 else HEADER_V1)))
+	var header := HEADER if ver >= 6 else (HEADER_V5 if ver == 5 else (HEADER_V4 if ver == 4 else (HEADER_V3 if ver == 3 else (HEADER_V2 if v2 else HEADER_V1))))
 	var stride := STRIDE if ver >= 5 else (STRIDE_V4 if v2 else STRIDE_V1)
 	var s := PerceptionFrame.new()
 	s.time_s = a[1]
@@ -83,7 +93,7 @@ static func from_packed(a: PackedFloat32Array, names: PackedStringArray) -> Perc
 		s.ego_err = a[27]
 		s.ego_err_physics = a[28]
 		s.recording = a[29] > 0.5
-	if ver >= 5 and a.size() >= HEADER:
+	if ver >= 5 and a.size() >= HEADER_V5:
 		s.has_calib = true
 		s.horizon_y = a[30]
 		s.pitch_total_deg = a[31]
@@ -93,6 +103,15 @@ static func from_packed(a: PackedFloat32Array, names: PackedStringArray) -> Perc
 		s.focal_source = int(a[35])
 		if a[36] > 0.1:
 			s.aspect = a[36]
+	if ver >= 6 and a.size() >= HEADER:
+		s.lanes_available = a[37] > 0.5
+		for k in 6:
+			var b := 38 + 7 * k
+			if a[b] > 0.0 and not is_nan(a[b + 2]):
+				s.lanes.append({"slot": k, "type": int(a[b + 1]), "conf": a[b], "a": a[b + 2], "b": a[b + 3],
+					"c": a[b + 4], "z_near": a[b + 5], "z_far": a[b + 6]})
+		s.stop_z = a[80]
+		s.cross_z = a[81]
 	var n := int(a[7])
 	for i in n:
 		var b := header + i * stride

@@ -184,6 +184,12 @@ func _process(delta: float) -> void:
 		txt += "objects %d: %s\n" % [s.objects.size(), ", ".join(cs)]
 		txt += "pitch %.1f° · roll %.1f° · speed %s\n" % [s.pitch_deg, s.roll_deg,
 			"unknown" if s.speed_mps < 0 else "%.1f m/s (%d mph)" % [s.speed_mps, roundi(s.speed_mps * 2.23694)]]
+		if source.live:
+			var ln := PackedStringArray()
+			for l in s.lanes:
+				ln.append("%d:%s %.0f%%" % [l["slot"], PerceptionFrame.LANE_TYPES[clampi(int(l["type"]), 0, 6)], float(l["conf"]) * 100.0])
+			txt += "lanes: %s\n" % ((", ".join(ln) if ln.size() > 0 else "none seen (nothing drawn)") if s.lanes_available
+				else "lane model not installed (no lines drawn)")
 		txt += "camera: %s (reason %d)" % [CAM_NAMES[clampi(s.cam_state, 0, 2)], s.cam_reason]
 		if source.live:
 			txt += " · last frame %.2f s ago" % source.seconds_since_frame()
