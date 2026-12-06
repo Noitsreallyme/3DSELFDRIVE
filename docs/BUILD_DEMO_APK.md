@@ -7,7 +7,7 @@ Two APKs:
   Without a camera or model it falls back to the demo drive automatically.
 - **SDViz Debug (2D app)**: live camera feed with boxes, BEV, calibration. `android/app`.
 
-Needs: Android Studio (SDK 35 + NDK from the project), JDK 17, Godot 4.7 editor + its Android export templates.
+Needs: Android Studio (SDK 35 + NDK 29.0.14206865, see perception/build.gradle.kts), JDK 17, Godot 4.7 editor + its Android export templates.
 
 ## 1. Model from the pod (any checkpoint works; training continues)
 On the pod:
@@ -33,10 +33,15 @@ bash godot/tools/copy_plugin.sh                    # builds :perception + :godot
 ## 3. Godot APK
 ```bash
 GODOT=/Applications/Godot.app/Contents/MacOS/Godot
-$GODOT --headless --path godot --install-android-build-template   # once (creates godot/android/build)
+$GODOT --headless --path godot --install-android-build-template   # once (creates godot/android/build); may hang, see below
 mkdir -p build
 $GODOT --headless --path godot --export-debug "Android" ../build/SDViz-debug.apk
 ```
+If `--install-android-build-template` hangs (it did on the Mac), install the template by hand:
+in the editor use Project > Install Android Build Template, or unzip `android_source.zip` from the
+Godot export templates folder (`~/Library/Application Support/Godot/export_templates/4.7.*/`) into
+`godot/android/build/` and write the template version (e.g. `4.7.2.stable`) to `godot/android/.build_version`.
+
 If the export complains about the preset, open the project in the editor once (Project > Export >
 Android), check: Gradle build on, arm64-v8a, Camera + Access Fine/Coarse Location permissions,
 debug keystore set in Editor Settings > Export > Android; then rerun the export command.
