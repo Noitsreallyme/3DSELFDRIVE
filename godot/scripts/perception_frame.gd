@@ -7,8 +7,10 @@ const HEADER_V1 := 8
 const STRIDE_V1 := 9
 const HEADER_V2 := 12
 const HEADER_V3 := 14
-const HEADER := 30  # must match SceneState.HEADER / STRIDE in android/perception/.../Perception.kt
-const STRIDE := 23
+const HEADER_V4 := 30
+const STRIDE_V4 := 23
+const HEADER := 37  # must match SceneState.HEADER / STRIDE in android/perception/.../Perception.kt
+const STRIDE := 29
 const PRED_N := 6   # predicted points per object, at 0.5, 1.0 ... 3.0 s
 
 var time_s: float = 0.0
@@ -30,22 +32,35 @@ var learned_km := 0.0
 var ego_err := NAN          ## learned path error (m), scored before training on it
 var ego_err_physics := NAN  ## same for physics alone (keep speed and turn rate)
 var recording := false
+## distance calibration diagnostics (v5, live only; NaN / 0 when unknown)
+var horizon_y := NAN       ## horizon row, 0..1 of frame height (from gravity pitch + offset)
+var pitch_total_deg := NAN ## pitch used for distance (gravity + offset), + = looking down
+var focal_px := 0.0        ## fx in pixels at the frame width
+var cam_height := 0.0      ## camera height above the road (m)
+var pitch_offset_deg := 0.0
+var focal_source := -1     ## 0 guess, 1 lens specs, 2 factory intrinsics, -1 unknown
+var aspect := 16.0 / 9.0   ## frame width / height
+var has_calib := false
 ## Array of Dictionary: {id:int, cls:String, pos:Vector3 (ego frame), score:float,
-##   pred: PackedVector2Array of (x, z) ego frame at 0.5..3 s (empty = no prediction yet)}
+##   pred: PackedVector2Array of (x, z) ego frame at 0.5..3 s (empty = no prediction yet),
+##   v5 only: z_plane (distance from the box bottom on the road), z_size (distance from the
+##   class size prior), box: Rect2 in 0..1 of the frame}
 var objects: Array = []
 
 
-## From the Android plugin: SceneState.pack() layout (version 4; older versions have shorter headers)
-## header: [4, time_s, infer_ms, gpu, fps, pitch, roll, n, speed, pred_ade, pred_fde, pred_n, cam_state, cam_reason,
-##          6 x (ego_x, ego_z), learned_km, ego_err, ego_err_physics, recording]
-## then n x (id, cls, x, y, z, length, width, height, score, vx, vz, 6 x (px, pz))
+## From the Android plugin: SceneState.pack() layout (version 5; older versions have shorter headers)
+## header: [5, time_s, infer_ms, gpu, fps, pitch, roll, n, speed, pred_ade, pred_fde, pred_n, cam_state, cam_reason,
+##          6 x (ego_x, ego_z), learned_km, ego_err, ego_err_physics, recording,
+##          horizon_y, pitch_total, focal_px, cam_height, pitch_offset, focal_source, aspect]
+## then n x (id, cls, x, y, z, length, width, height, score, vx, vz, 6 x (px, pz),
+##           z_plane, z_size, box x1, y1, x2, y2)
 static func from_packed(a: PackedFloat32Array, names: PackedStringArray) -> PerceptionFrame:
 	if a.size() < HEADER_V1:
 		return null
 	var v2 := int(a[0]) >= 2
 	var ver := int(a[0])
-	var header := HEADER if ver >= 4 else (HEADER_V3 if ver == 3 else (HEADER_V2 if v2 else HEADER_V1))
-	var stride := STRIDE if v2 else STRIDE_V1
+	var header := HEADER if ver >= 5 else (HEADER_V4 if ver == 4 else (HEADER_V3 if ver == 3 else (HEADER_V2 if v2 else HEADER_V1)))
+	var stride := STRIDE if ver >= 5 else (STRIDE_V4 if v2 else STRIDE_V1)
 	var s := PerceptionFrame.new()
 	s.time_s = a[1]
 	s.infer_ms = a[2]
@@ -60,7 +75,7 @@ static func from_packed(a: PackedFloat32Array, names: PackedStringArray) -> Perc
 	if ver >= 3 and a.size() >= HEADER_V3:
 		s.cam_state = int(a[12])
 		s.cam_reason = int(a[13])
-	if ver >= 4 and a.size() >= HEADER:
+	if ver >= 4 and a.size() >= HEADER_V4:
 		if not is_nan(a[14]):
 			for k in 6:
 				s.ego_path.append(Vector2(a[14 + 2 * k], a[15 + 2 * k]))
@@ -68,6 +83,16 @@ static func from_packed(a: PackedFloat32Array, names: PackedStringArray) -> Perc
 		s.ego_err = a[27]
 		s.ego_err_physics = a[28]
 		s.recording = a[29] > 0.5
+	if ver >= 5 and a.size() >= HEADER:
+		s.has_calib = true
+		s.horizon_y = a[30]
+		s.pitch_total_deg = a[31]
+		s.focal_px = a[32]
+		s.cam_height = a[33]
+		s.pitch_offset_deg = a[34]
+		s.focal_source = int(a[35])
+		if a[36] > 0.1:
+			s.aspect = a[36]
 	var n := int(a[7])
 	for i in n:
 		var b := header + i * stride
@@ -78,13 +103,18 @@ static func from_packed(a: PackedFloat32Array, names: PackedStringArray) -> Perc
 		if v2 and not is_nan(a[b + 11]):
 			for k in PRED_N:
 				pred.append(Vector2(a[b + 11 + 2 * k], a[b + 12 + 2 * k]))
-		s.objects.append({
+		var o := {
 			"id": int(a[b]),
 			"cls": names[ci] if ci < names.size() else "car",
 			"pos": Vector3(a[b + 2], a[b + 3], a[b + 4]),
 			"score": a[b + 8],
 			"pred": pred,
-		})
+		}
+		if ver >= 5:
+			o["z_plane"] = a[b + 23]
+			o["z_size"] = a[b + 24]
+			o["box"] = Rect2(a[b + 25], a[b + 26], a[b + 27] - a[b + 25], a[b + 28] - a[b + 26])
+		s.objects.append(o)
 	return s
 
 

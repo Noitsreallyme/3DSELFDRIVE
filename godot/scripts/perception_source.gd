@@ -51,6 +51,11 @@ func _ready() -> void:
 		status_changed.emit("Demo replay · %d frames" % _frames.size())
 
 
+## The Android plugin singleton, or null off-device (debug menu calibration calls).
+func plugin() -> Object:
+	return _plugin if has_plugin else null
+
+
 func log_event(text: String) -> void:
 	log_lines.append([Time.get_ticks_msec() / 1000.0, text])
 	if log_lines.size() > 200:

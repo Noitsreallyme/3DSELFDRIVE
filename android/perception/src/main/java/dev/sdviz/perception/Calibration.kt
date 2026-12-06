@@ -30,6 +30,8 @@ data class Calibration(
     val lateralOffset: Float = 0f,
     /** Distance from the camera back to the front bumper (m); used to place the ego car. */
     val camToBumper: Float = 1.9f,
+    /** where fx/fy came from: 0 = default guess, 1 = lens specs (focal / sensor size), 2 = factory intrinsics */
+    val focalSource: Int = 0,
 ) {
     fun scaledTo(w: Int, h: Int): Calibration {
         val sx = w / refW.toFloat()
@@ -40,7 +42,7 @@ data class Calibration(
     fun toJson(): String = JSONObject().apply {
         put("refW", refW); put("refH", refH); put("fx", fx); put("fy", fy); put("cx", cx); put("cy", cy)
         put("camHeight", camHeight); put("pitchOffsetDeg", pitchOffsetDeg)
-        put("lateralOffset", lateralOffset); put("camToBumper", camToBumper)
+        put("lateralOffset", lateralOffset); put("camToBumper", camToBumper); put("focalSource", focalSource)
     }.toString(2)
 
     companion object {
@@ -55,12 +57,23 @@ data class Calibration(
                 f("fx", d.fx), f("fy", d.fy), f("cx", d.cx), f("cy", d.cy),
                 f("camHeight", d.camHeight), f("pitchOffsetDeg", d.pitchOffsetDeg),
                 f("lateralOffset", d.lateralOffset), f("camToBumper", d.camToBumper),
+                j.optInt("focalSource", 0),
             )
         }
 
+        /** Saved mount settings; the focal length always comes from the phone's own camera data
+         *  when it has any (a saved default guess must not stick). */
         fun load(ctx: Context): Calibration {
             val f = File(ctx.filesDir, FILE)
-            return if (f.exists()) fromJson(f.readText()) else fromLensSpecs(ctx) ?: Calibration()
+            val saved = if (f.exists()) runCatching { fromJson(f.readText()) }.getOrNull() else null
+            val lens = fromLensSpecs(ctx)
+            return when {
+                saved == null -> lens ?: Calibration()
+                lens != null && lens.focalSource >= saved.focalSource ->
+                    saved.copy(refW = lens.refW, refH = lens.refH, fx = lens.fx, fy = lens.fy, cx = lens.cx, cy = lens.cy,
+                        focalSource = lens.focalSource)
+                else -> saved
+            }
         }
 
         fun save(ctx: Context, c: Calibration) = File(ctx.filesDir, FILE).writeText(c.toJson())
@@ -75,13 +88,32 @@ data class Calibration(
                 cm.getCameraCharacteristics(it).get(CameraCharacteristics.LENS_FACING) == CameraCharacteristics.LENS_FACING_BACK
             }
             val ch = cm.getCameraCharacteristics(id)
-            val focal = ch.get(CameraCharacteristics.LENS_INFO_AVAILABLE_FOCAL_LENGTHS)!!.first()
-            val sensor = ch.get(CameraCharacteristics.SENSOR_INFO_PHYSICAL_SIZE)!!
             // A 16:9 stream uses the full sensor width (4:3 sensor, cropped top/bottom).
-            val fx = focal / sensor.width * w
-            Calibration(refW = w, refH = h, fx = fx, fy = fx, cx = w / 2f, cy = h / 2f)
+            val active = ch.get(CameraCharacteristics.SENSOR_INFO_ACTIVE_ARRAY_SIZE)
+            val intr = if (android.os.Build.VERSION.SDK_INT >= 28) ch.get(CameraCharacteristics.LENS_INTRINSIC_CALIBRATION) else null
+            if (intr != null && active != null && intr[0] > 0f && active.width() > 0) {
+                // factory intrinsics, in active-array pixels -> stream pixels
+                val s = w / active.width().toFloat()
+                Calibration(refW = w, refH = h, fx = intr[0] * s, fy = intr[1] * s, cx = w / 2f, cy = h / 2f, focalSource = 2)
+            } else {
+                val focal = ch.get(CameraCharacteristics.LENS_INFO_AVAILABLE_FOCAL_LENGTHS)!!.first()
+                val sensor = ch.get(CameraCharacteristics.SENSOR_INFO_PHYSICAL_SIZE)!!
+                val fx = focal / sensor.width * w
+                Calibration(refW = w, refH = h, fx = fx, fy = fx, cx = w / 2f, cy = h / 2f, focalSource = 1)
+            }
         } catch (e: Exception) {
             null
+        }
+
+        /**
+         * "Park X m behind a car": the pitch offset that makes the ground-plane distance to the
+         * bottom of that car's box equal what you measured. boxBottomY in the calibration's pixels,
+         * gravityPitch in radians (+ = looking down), distance = camera to the car's rear (m).
+         */
+        fun pitchOffsetForDistance(c: Calibration, boxBottomY: Float, gravityPitch: Float, distance: Float): Float {
+            val below = kotlin.math.atan((boxBottomY - c.cy) / c.fy)          // ray angle below the optical axis
+            val total = kotlin.math.atan(c.camHeight / distance) - below      // pitch that puts that ray on the road at `distance`
+            return Math.toDegrees((total - gravityPitch).toDouble()).toFloat()
         }
     }
 }

@@ -80,6 +80,18 @@ class SDVizPlugin(godot: Godot) : GodotPlugin(godot) {
         p.calibration = p.calibration.copy(camHeight = camHeight, pitchOffsetDeg = pitchOffsetDeg, lateralOffset = lateralOffset)
     }
 
+    /**
+     * "Park X m behind a car": with a car straight ahead at a tape-measured distance (camera to its
+     * rear bumper), solve and save the pitch offset. Returns the new offset (deg), or NaN if no car
+     * is straight ahead right now (or the answer is implausible, > 15 deg).
+     */
+    @UsedByGodot
+    fun calibrateDistance(distance: Float): Float = perception?.calibrateDistance(distance) ?: Float.NaN
+
+    /** Current calibration as JSON (focal, principal point, height, pitch offset, focal source). */
+    @UsedByGodot
+    fun getCalibration(): String = perception?.calibration?.toJson() ?: ""
+
     override fun onMainRequestPermissionsResult(requestCode: Int, permissions: Array<out String>?, grantResults: IntArray?) {
         if (requestCode == REQ && pendingStart) {
             pendingStart = false

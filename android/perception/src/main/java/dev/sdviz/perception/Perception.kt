@@ -34,6 +34,8 @@ data class Object3D(
     val rx: Float = x, val rz: Float = z,
     /** motion prediction: velocity over ground (ego axes, m/s) and path (x,z pairs at MotionConst.HORIZONS, ego frame now) */
     val pred: Prediction? = null,
+    /** distance diagnostics: ground-plane estimate and size-prior estimate (m, NaN = none) */
+    val zPlane: Float = Float.NaN, val zSize: Float = Float.NaN,
 )
 
 data class SceneState(
@@ -55,23 +57,30 @@ data class SceneState(
     val recording: Boolean = false,
     /** GPS fix for the drive log: lat, lon, bearing, accuracy */
     val fix: DoubleArray? = null,
+    /** calibration diagnostics: horizon row (0..1 of frame height), total pitch (deg), fx (px at frame width),
+     *  camera height (m), pitch offset (deg), focal source (0 guess, 1 lens specs, 2 factory intrinsics) */
+    val horizonY: Float = Float.NaN, val pitchTotalDeg: Float = 0f, val focalPx: Float = 0f,
+    val camHeight: Float = 0f, val pitchOffsetDeg: Float = 0f, val focalSource: Int = 0,
 ) {
     /**
-     * Flat packing for the Godot bridge (one PackedFloat32Array per frame), version 4:
-     * header (30): [4, timeMs/1000, inferMs, gpu, fps, pitchDeg, rollDeg, n, speed, predAde, predFde, predN,
+     * Flat packing for the Godot bridge (one PackedFloat32Array per frame), version 5:
+     * header (37): [5, timeMs/1000, inferMs, gpu, fps, pitchDeg, rollDeg, n, speed, predAde, predFde, predN,
      *               camState, camReason, 6 x (egoX, egoZ) (NaN = unknown), learnedKm, egoErr, egoErrPhysics,
-     *               recording]
-     * then n x 23: id, cls, x, y, z, length, width, height, score, vx, vz, 6 x (px, pz)  (NaN = no prediction)
+     *               recording, horizonY, pitchTotalDeg, focalPx, camHeight, pitchOffsetDeg, focalSource, frameW/frameH]
+     * then n x 29: id, cls, x, y, z, length, width, height, score, vx, vz, 6 x (px, pz)  (NaN = no prediction),
+     *              zPlane, zSize, box x1, y1, x2, y2 (0..1 of the frame)
      * Must match godot/scripts/perception_frame.gd.
      */
     fun pack(): FloatArray {
         val out = FloatArray(HEADER + objects.size * STRIDE)
-        out[0] = 4f; out[1] = (timeMs % 10_000_000L) / 1000f; out[2] = inferMs; out[3] = if (gpu) 1f else 0f
+        out[0] = 5f; out[1] = (timeMs % 10_000_000L) / 1000f; out[2] = inferMs; out[3] = if (gpu) 1f else 0f
         out[4] = fps; out[5] = pitchDeg; out[6] = rollDeg; out[7] = objects.size.toFloat()
         out[8] = speedMps; out[9] = predAde; out[10] = predFde; out[11] = predN.toFloat()
         out[12] = camState.toFloat(); out[13] = camReason.toFloat()
         for (k in 0 until 12) out[14 + k] = egoPath?.getOrNull(k) ?: Float.NaN
         out[26] = learnedKm; out[27] = egoErr; out[28] = egoErrPhysics; out[29] = if (recording) 1f else 0f
+        out[30] = horizonY; out[31] = pitchTotalDeg; out[32] = focalPx; out[33] = camHeight; out[34] = pitchOffsetDeg
+        out[35] = focalSource.toFloat(); out[36] = if (frameH > 0) frameW / frameH.toFloat() else 16f / 9f
         objects.forEachIndexed { i, o ->
             val b = HEADER + i * STRIDE
             out[b] = o.id.toFloat(); out[b + 1] = o.cls.toFloat()
@@ -80,11 +89,14 @@ data class SceneState(
             val p = o.pred
             out[b + 9] = p?.vx ?: Float.NaN; out[b + 10] = p?.vz ?: Float.NaN
             for (k in 0 until 12) out[b + 11 + k] = p?.path?.getOrNull(k) ?: Float.NaN
+            out[b + 23] = o.zPlane; out[b + 24] = o.zSize
+            val fw = if (frameW > 0) frameW.toFloat() else 1f; val fh = if (frameH > 0) frameH.toFloat() else 1f
+            out[b + 25] = o.bx1 / fw; out[b + 26] = o.by1 / fh; out[b + 27] = o.bx2 / fw; out[b + 28] = o.by2 / fh
         }
         return out
     }
 
-    companion object { const val HEADER = 30; const val STRIDE = 23 }
+    companion object { const val HEADER = 37; const val STRIDE = 29 }
 }
 
 /**
@@ -171,6 +183,22 @@ class Perception(
         exec.execute { ego.flush() }
     }
 
+    @Volatile private var lastLead: Pair<Float, Calibration>? = null
+    @Volatile private var lastGravityPitch = 0f
+
+    /**
+     * "Park X m behind a car" check: with a car straight ahead at a measured distance (camera to
+     * its rear bumper), set the pitch offset so the ground-plane distance matches. Returns the new
+     * offset in degrees, or NaN if no car is straight ahead right now.
+     */
+    fun calibrateDistance(distanceM: Float): Float {
+        val (bottomY, cal) = lastLead ?: return Float.NaN
+        val off = Calibration.pitchOffsetForDistance(cal, bottomY, lastGravityPitch, distanceM)
+        if (off.isNaN() || kotlin.math.abs(off) > 15f) return Float.NaN
+        calibration = calibration.copy(pitchOffsetDeg = off)
+        return off
+    }
+
     /** Manual recording (the REC button). Automatic recording runs anyway while driving. */
     fun startRecording(): File = recorder.start(isManual = true)
 
@@ -215,7 +243,7 @@ class Perception(
                 s[0] += 0.5f * (p[0] - s[0]); s[1] = p[1]; s[2] += 0.3f * (p[2] - s[2])
                 val pr = lift.prior(t.cls)
                 Object3D(t.id, t.cls, names[t.cls], s[0], s[1], s[2], pr.length, pr.width, pr.height, t.score,
-                    t.x1, t.y1, t.x2, t.y2, rx = p[0], rz = p[2], pred = preds[t.id])
+                    t.x1, t.y1, t.x2, t.y2, rx = p[0], rz = p[2], pred = preds[t.id], zPlane = p[3], zSize = p[4])
             }
 
             val now = System.nanoTime()
@@ -229,7 +257,12 @@ class Perception(
                 if (predictOthers) motion.scored() else 0,
                 health.state, health.reason, health.luma, health.sharpness,
                 egoOut?.path, (ego.metersLearned / 1000).toFloat(), ego.errLearned.toFloat(), ego.errPhysics.toFloat(),
-                recorder.recording, odometry.fix)
+                recorder.recording, odometry.fix,
+                (cal.cy - cal.fy * kotlin.math.tan(pitch)) / fh, Math.toDegrees(pitch.toDouble()).toFloat(), cal.fx,
+                cal.camHeight, cal.pitchOffsetDeg, cal.focalSource)
+            lastLead = objs.filter { names[it.cls] in setOf("car", "truck", "bus") && kotlin.math.abs(it.x) < 1.6f }
+                .minByOrNull { it.z }?.let { Pair(it.by2, cal) }
+            lastGravityPitch = if (horizon.valid) horizon.pitchRad else 0f
             if (recorder.recording) recorder.line(toJson(state))
             listener(state)
         } finally {

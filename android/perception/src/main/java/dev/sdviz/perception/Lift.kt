@@ -101,7 +101,8 @@ class Lift(private val names: List<String>) {
         val y = if (p.mountHeight > 0f) p.mountHeight else p.height / 2
         // the box face we see is the near side: move to the footprint center
         val zc = z + if (p.mountHeight > 0f) 0f else p.length / 2
-        return floatArrayOf(x, y, zc)
+        // + diagnostics for the debug menu: the two independent distance estimates
+        return floatArrayOf(x, y, zc, zPlane, zSize)
     }
 
     private fun fuse(zPlane: Float, zSize: Float): Float? {

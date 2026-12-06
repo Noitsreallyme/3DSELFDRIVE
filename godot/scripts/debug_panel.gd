@@ -28,6 +28,16 @@ var _frames := 0
 var _pfps := 0.0
 var _pfps_t := 0.0
 var _refresh := 0.0
+# distance / calibration section
+var _calib: Label
+var _cam_view: Control
+var _ztable: Label
+var _height: SpinBox
+var _pitch: HSlider
+var _pitch_lbl: Label
+var _park: SpinBox
+var _calib_synced := false
+var _suggest_h := NAN
 
 
 func _init(src: PerceptionSource, h: Hud) -> void:
@@ -106,6 +116,8 @@ func _ready() -> void:
 	_bev.custom_minimum_size = Vector2(400, 260)
 	_bev.draw.connect(_draw_bev)
 	v.add_child(_bev)
+
+	_build_calibration(v)
 
 	v.add_child(_title("SELF-LEARNING (our own path)"))
 	_learn = _small("")
@@ -191,6 +203,8 @@ func _process(delta: float) -> void:
 		lines.append("%7.1f  %s" % [e[0], e[1]])
 	_log.text = "\n".join(lines)
 	_bev.queue_redraw()
+	_update_calibration(s)
+	_cam_view.queue_redraw()
 
 
 func _draw_bev() -> void:
@@ -220,6 +234,263 @@ func _draw_bev() -> void:
 		var pt := Vector2(ox + p.x * k, oy - p.z * k)
 		_bev.draw_circle(pt, 5.0, c)
 		_bev.draw_string(ThemeDB.fallback_font, pt + Vector2(7, 4), "%s %.0fm" % [o["cls"], p.z], HORIZONTAL_ALIGNMENT_LEFT, -1, 10, Color(1, 1, 1, 0.6))
+
+
+# ---------------------------------------------------------------- distance / calibration
+
+func _build_calibration(v: VBoxContainer) -> void:
+	v.add_child(_title("DISTANCE / CALIBRATION"))
+	_calib = _small("")
+	_calib.autowrap_mode = TextServer.AUTOWRAP_WORD_SMART
+	_calib.custom_minimum_size = Vector2(400, 0)
+	v.add_child(_calib)
+
+	v.add_child(_small("Camera view: boxes, and the horizon the distance math assumes (dashed).\nOn a flat road it should sit on the real horizon / where the lanes meet."))
+	_cam_view = Control.new()
+	_cam_view.custom_minimum_size = Vector2(400, 225)
+	_cam_view.draw.connect(_draw_cam_view)
+	v.add_child(_cam_view)
+
+	var r1 := HBoxContainer.new()
+	r1.add_child(_small("Camera height (m)"))
+	_height = SpinBox.new()
+	_height.min_value = 0.5
+	_height.max_value = 3.0
+	_height.step = 0.05
+	_height.value = 1.3
+	_height.tooltip_text = "Lens height above the road. Sedan windshield ~1.2-1.3 m, SUV ~1.5-1.7 m."
+	r1.add_child(_height)
+	r1.add_child(_button("Apply", func(): _apply_mount(_height.value, _pitch.value)))
+	v.add_child(r1)
+
+	var r2 := HBoxContainer.new()
+	_pitch_lbl = _small("Pitch offset +0.0°")
+	_pitch_lbl.custom_minimum_size = Vector2(150, 0)
+	r2.add_child(_pitch_lbl)
+	_pitch = HSlider.new()
+	_pitch.min_value = -10.0
+	_pitch.max_value = 10.0
+	_pitch.step = 0.1
+	_pitch.size_flags_horizontal = Control.SIZE_EXPAND_FILL
+	_pitch.value_changed.connect(func(x): _pitch_lbl.text = "Pitch offset %+.1f°" % x)
+	_pitch.drag_ended.connect(func(_changed): _apply_mount(_height.value, _pitch.value))
+	r2.add_child(_pitch)
+	r2.add_child(_button("Zero", _zero_pitch))
+	v.add_child(r2)
+
+	v.add_child(_small("Park check: stop straight behind a parked car, tape-measure from the\nphone lens to its rear bumper, enter it, then press Calibrate."))
+	var r3 := HBoxContainer.new()
+	r3.add_child(_small("Distance (m)"))
+	_park = SpinBox.new()
+	_park.min_value = 2.0
+	_park.max_value = 30.0
+	_park.step = 0.1
+	_park.value = 5.0
+	r3.add_child(_park)
+	r3.add_child(_button("Calibrate", _park_calibrate))
+	v.add_child(r3)
+	var r4 := HBoxContainer.new()
+	r4.add_child(_button("Use size-prior height", _use_size_height))
+	r4.add_child(_button("Log calibration", _log_calibration))
+	v.add_child(r4)
+
+	v.add_child(_small("Per object: fused distance, road-plane distance (box bottom),\nsize-prior distance (box height vs typical size). Road and size are to the\nnear face and should agree; center adds half the object's length."))
+	_ztable = _small("")
+	_ztable.add_theme_font_override("font", _mono())
+	_ztable.add_theme_font_size_override("font_size", 12)
+	v.add_child(_ztable)
+
+
+func _mono() -> Font:
+	var f := SystemFont.new()
+	f.font_names = PackedStringArray(["monospace", "Roboto Mono", "Droid Sans Mono", "Courier New"])
+	return f
+
+
+func _zero_pitch() -> void:
+	_pitch.set_value_no_signal(0.0)
+	_pitch_lbl.text = "Pitch offset +0.0°"
+	_apply_mount(_height.value, 0.0)
+
+
+func _use_size_height() -> void:
+	if is_nan(_suggest_h):
+		source.log_event("calib: need 3+ vehicles in view (and a height-type error) for a size-prior height")
+		return
+	_height.set_value_no_signal(_suggest_h)
+	_apply_mount(_suggest_h, _pitch.value)
+
+
+func _log_calibration() -> void:
+	var pl := source.plugin()
+	if pl == null:
+		source.log_event("calib: live camera only")
+		return
+	source.log_event("calib: " + str(pl.getCalibration()).replace("\n", " "))
+
+
+func _apply_mount(h: float, pitch: float) -> void:
+	var pl := source.plugin()
+	if pl == null:
+		source.log_event("calib: live camera only (no plugin in this build)")
+		return
+	var lateral := 0.0
+	var j = JSON.parse_string(str(pl.getCalibration()))
+	if j is Dictionary:
+		lateral = float(j.get("lateralOffset", 0.0))
+	pl.setMount(h, pitch, lateral)
+	source.log_event("calib: height %.2f m · pitch offset %+.1f° (saved)" % [h, pitch])
+
+
+func _park_calibrate() -> void:
+	var pl := source.plugin()
+	if pl == null or not source.live:
+		source.log_event("calib: switch to Live camera first")
+		return
+	var before := _lead_z()
+	var off: float = pl.calibrateDistance(_park.value)
+	if is_nan(off):
+		source.log_event("calib: no car straight ahead (or answer > 15°). Center the car in view and retry.")
+		return
+	_pitch.set_value_no_signal(off)
+	_pitch_lbl.text = "Pitch offset %+.1f°" % off
+	source.log_event("calib: car ahead read %s, you measured %.1f m -> pitch offset %+.2f° (saved)" % [
+		"%.1f m" % before if not is_nan(before) else "?", _park.value, off])
+
+
+## Nearest car/truck/bus roughly in our lane (same rule as Perception.calibrateDistance).
+func _lead_obj() -> Dictionary:
+	if _last == null:
+		return {}
+	var best := {}
+	for o in _last.objects:
+		var p: Vector3 = o["pos"]
+		if o["cls"] in ["car", "truck", "bus"] and absf(p.x) < 1.6 and p.z > 0.0:
+			if best.is_empty() or p.z < (best["pos"] as Vector3).z:
+				best = o
+	return best
+
+
+## Road-plane distance to the near face of the car ahead (what the park check measures).
+func _lead_z() -> float:
+	var o := _lead_obj()
+	return float(o.get("z_plane", NAN)) if not o.is_empty() else NAN
+
+
+func _update_calibration(s: PerceptionFrame) -> void:
+	if s == null or not s.has_calib:
+		if source.live:
+			_calib.text = "waiting for frames from the camera..."
+		else:
+			_calib.text = "Live camera only. The demo replay has no calibration data;\nswitch to Live camera to calibrate distance."
+		_ztable.text = ""
+		_suggest_h = NAN
+		return
+	if not _calib_synced:
+		_calib_synced = true
+		_height.set_value_no_signal(s.cam_height)
+		_pitch.set_value_no_signal(s.pitch_offset_deg)
+		_pitch_lbl.text = "Pitch offset %+.1f°" % s.pitch_offset_deg
+	var src := "?"
+	if s.focal_source >= 0:
+		src = ["GUESS (no lens data, distances may be off)", "lens specs", "factory intrinsics"][clampi(s.focal_source, 0, 2)]
+	var t := "focal %.0f px (%s)\n" % [s.focal_px, src]
+	t += "height %.2f m · pitch used %+.1f° (gravity %+.1f°, offset %+.1f°)\n" % [
+		s.cam_height, s.pitch_total_deg, s.pitch_total_deg - s.pitch_offset_deg, s.pitch_offset_deg]
+	t += "horizon at %.0f%% of frame height · frame aspect %.2f" % [s.horizon_y * 100.0, s.aspect]
+	var lead := _lead_obj()
+	if not lead.is_empty():
+		t += "\ncar ahead, to its rear bumper: road %.1f m · size prior %.1f m" % [
+			float(lead.get("z_plane", NAN)), float(lead.get("z_size", NAN))]
+	_calib.text = t
+
+	# per-object table and a size-prior sanity hint
+	var rows := PackedStringArray(["%-10s %6s %6s %6s %5s" % ["class", "center", "road", "size", "s/r"]])
+	var ratios: Array[float] = []
+	var near_r: Array[float] = []
+	var far_r: Array[float] = []
+	var objs := s.objects.duplicate()
+	objs.sort_custom(func(a, b): return (a["pos"] as Vector3).z < (b["pos"] as Vector3).z)
+	for o in objs:
+		var zp := float(o.get("z_plane", NAN))
+		var zs := float(o.get("z_size", NAN))
+		var ratio := zs / zp if zp > 0.5 and not is_nan(zs) else NAN
+		if rows.size() <= 10:
+			rows.append("%-10s %6.1f %6s %6s %5s" % [str(o["cls"]).substr(0, 10), (o["pos"] as Vector3).z,
+				"%.1f" % zp if not is_nan(zp) else "-", "%.1f" % zs if not is_nan(zs) else "-",
+				"%.2f" % ratio if not is_nan(ratio) else "-"])
+		# cars have the most reliable size prior
+		if o["cls"] in ["car", "truck", "bus"] and not is_nan(ratio) and ratio > 0.3 and ratio < 3.0:
+			ratios.append(ratio)
+			if zp < 15.0:
+				near_r.append(ratio)
+			else:
+				far_r.append(ratio)
+	var hint := ""
+	_suggest_h = NAN
+	if ratios.size() >= 3:
+		var med := _median(ratios)
+		hint = "\nmedian size/road %.2f over %d vehicles: " % [med, ratios.size()]
+		if absf(med - 1.0) < 0.12:
+			hint += "consistent."
+		else:
+			hint += "road-plane distances look too %s. " % ("SHORT" if med > 1.0 else "LONG")
+			if near_r.size() >= 2 and far_r.size() >= 2 and absf(_median(far_r) - _median(near_r)) > 0.2:
+				hint += "Error grows with distance: pitch is off (use the park check)."
+			else:
+				_suggest_h = clampf(s.cam_height * med, 0.6, 2.5)
+				hint += "Roughly constant: height may be wrong (size prior suggests %.2f m)." % _suggest_h
+	else:
+		hint = "\n(need 3+ vehicles in view for the size-prior check)"
+	_ztable.text = "\n".join(rows) + hint
+
+
+func _median(a: Array[float]) -> float:
+	var b := a.duplicate()
+	b.sort()
+	return b[int(b.size() / 2.0)]
+
+
+func _draw_cam_view() -> void:
+	var full := Rect2(Vector2.ZERO, _cam_view.size)
+	_cam_view.draw_rect(full, Color(0.13, 0.145, 0.16))
+	var asp := _last.aspect if _last and _last.has_calib else 16.0 / 9.0
+	var w := full.size.x
+	var h := w / asp
+	if h > full.size.y:
+		h = full.size.y
+		w = h * asp
+	var r := Rect2((full.size.x - w) / 2.0, (full.size.y - h) / 2.0, w, h)
+	_cam_view.draw_rect(r, Color(0.07, 0.08, 0.09))
+	_cam_view.draw_rect(r, Color(1, 1, 1, 0.25), false, 1.0)
+	if _last == null or not _last.has_calib:
+		_cam_view.draw_string(ThemeDB.fallback_font, r.position + Vector2(10, 20), "live camera only",
+			HORIZONTAL_ALIGNMENT_LEFT, -1, 12, Color(1, 1, 1, 0.5))
+		return
+	# image center cross (principal point approx.)
+	var c := r.get_center()
+	_cam_view.draw_line(c - Vector2(8, 0), c + Vector2(8, 0), Color(1, 1, 1, 0.3))
+	_cam_view.draw_line(c - Vector2(0, 8), c + Vector2(0, 8), Color(1, 1, 1, 0.3))
+	# assumed horizon, tilted by roll
+	if not is_nan(_last.horizon_y):
+		var y := r.position.y + clampf(_last.horizon_y, -0.5, 1.5) * h
+		var tilt := tan(deg_to_rad(_last.roll_deg)) * w / 2.0
+		var a := Vector2(r.position.x, y + tilt)
+		var b := Vector2(r.end.x, y - tilt)
+		_cam_view.draw_dashed_line(a, b, Color("f5a524"), 2.0, 8.0)
+		_cam_view.draw_string(ThemeDB.fallback_font, Vector2(r.position.x + 4, y - 4), "horizon (assumed)",
+			HORIZONTAL_ALIGNMENT_LEFT, -1, 10, Color("f5a524"))
+	var lead := _lead_obj()
+	for o in _last.objects:
+		if not o.has("box"):
+			continue
+		var bx: Rect2 = o["box"]
+		var br := Rect2(r.position + bx.position * r.size, bx.size * r.size)
+		var col: Color = CLASS_COLORS.get(o["cls"], Color.WHITE)
+		var is_lead: bool = not lead.is_empty() and o["id"] == lead["id"]
+		_cam_view.draw_rect(br, col, false, 3.0 if is_lead else 1.5)
+		_cam_view.draw_string(ThemeDB.fallback_font, br.position + Vector2(2, -3), "%.0fm" % (o["pos"] as Vector3).z,
+			HORIZONTAL_ALIGNMENT_LEFT, -1, 10, col)
 
 
 func _title(t: String) -> Label:
