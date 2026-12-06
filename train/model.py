@@ -111,9 +111,12 @@ class SDNet(nn.Module):
         self.register_buffer("in_scale", torch.tensor([1 / (255.0 * s) for s in STD]).view(1, 3, 1, 1))
         self.register_buffer("in_shift", torch.tensor([-m / s for m, s in zip(MEAN, STD)]).view(1, 3, 1, 1))
 
+    def features(self, x):
+        return self.neck(self.backbone(x * self.in_scale + self.in_shift))
+
     def forward(self, x):
         """x: RGB float 0..255, [B,3,S,S]."""
-        f = self.neck(self.backbone(x * self.in_scale + self.in_shift))
+        f = self.features(x)
         return self.hm(f), self.wh(f), self.off(f), self.rot(f), self.dim(f)
 
 
@@ -128,8 +131,10 @@ class ExportWrapper(nn.Module):
         self.with3d = with3d
 
     def forward(self, x):
-        hm, wh, off, rot, dim = self.model(x)
-        parts = [torch.sigmoid(hm), wh, torch.sigmoid(off)]
+        # only run the heads that ship: unused branches in the traced graph crash pnnx
+        m = self.model
+        f = m.features(x)
+        parts = [torch.sigmoid(m.hm(f)), m.wh(f), torch.sigmoid(m.off(f))]
         if self.with3d:
-            parts += [rot, dim]
+            parts += [m.rot(f), m.dim(f)]
         return torch.cat(parts, 1)
