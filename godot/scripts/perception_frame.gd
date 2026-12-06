@@ -10,8 +10,10 @@ const HEADER_V3 := 14
 const HEADER_V4 := 30
 const STRIDE_V4 := 23
 const HEADER_V5 := 37
-const HEADER := 82  # must match SceneState.HEADER / STRIDE in android/perception/.../Perception.kt
-const STRIDE := 29
+const HEADER_V6 := 82
+const STRIDE_V6 := 29
+const HEADER := 100  # must match SceneState.HEADER / STRIDE in android/perception/.../Perception.kt
+const STRIDE := 30
 const PRED_N := 6   # predicted points per object, at 0.5, 1.0 ... 3.0 s
 
 var time_s: float = 0.0
@@ -50,6 +52,12 @@ var lanes_available := false
 var lanes: Array = []
 var stop_z := NAN    ## stop line ahead (m) or NAN
 var cross_z := NAN   ## crosswalk ahead (m) or NAN
+## comma.ai openpilot model (v7, live only): 0 not installed, 1 running, 2 off, 3 error
+var op_state := 0
+var op_ms := 0.0
+var op_age := NAN
+var op_lead := Vector3(NAN, NAN, NAN)   ## (probability, ahead m, lateral m + = right)
+var op_plan := PackedVector2Array()     ## (x right, z forward) at 0.5..3 s
 const LANE_TYPES := ["solid_white", "dashed_white", "double_white", "solid_yellow", "dashed_yellow", "double_yellow", "other"]
 ## Array of Dictionary: {id:int, cls:String, pos:Vector3 (ego frame), score:float,
 ##   pred: PackedVector2Array of (x, z) ego frame at 0.5..3 s (empty = no prediction yet),
@@ -69,8 +77,8 @@ static func from_packed(a: PackedFloat32Array, names: PackedStringArray) -> Perc
 		return null
 	var v2 := int(a[0]) >= 2
 	var ver := int(a[0])
-	var header := HEADER if ver >= 6 else (HEADER_V5 if ver == 5 else (HEADER_V4 if ver == 4 else (HEADER_V3 if ver == 3 else (HEADER_V2 if v2 else HEADER_V1))))
-	var stride := STRIDE if ver >= 5 else (STRIDE_V4 if v2 else STRIDE_V1)
+	var header := HEADER if ver >= 7 else (HEADER_V6 if ver == 6 else (HEADER_V5 if ver == 5 else (HEADER_V4 if ver == 4 else (HEADER_V3 if ver == 3 else (HEADER_V2 if v2 else HEADER_V1)))))
+	var stride := STRIDE if ver >= 7 else (STRIDE_V6 if ver >= 5 else (STRIDE_V4 if v2 else STRIDE_V1))
 	var s := PerceptionFrame.new()
 	s.time_s = a[1]
 	s.infer_ms = a[2]
@@ -103,7 +111,7 @@ static func from_packed(a: PackedFloat32Array, names: PackedStringArray) -> Perc
 		s.focal_source = int(a[35])
 		if a[36] > 0.1:
 			s.aspect = a[36]
-	if ver >= 6 and a.size() >= HEADER:
+	if ver >= 6 and a.size() >= HEADER_V6:
 		s.lanes_available = a[37] > 0.5
 		for k in 6:
 			var b := 38 + 7 * k
@@ -112,6 +120,14 @@ static func from_packed(a: PackedFloat32Array, names: PackedStringArray) -> Perc
 					"c": a[b + 4], "z_near": a[b + 5], "z_far": a[b + 6]})
 		s.stop_z = a[80]
 		s.cross_z = a[81]
+	if ver >= 7 and a.size() >= HEADER:
+		s.op_state = int(a[82])
+		s.op_ms = a[83]
+		s.op_lead = Vector3(a[84], a[85], a[86])
+		if not is_nan(a[87]):
+			for k in 6:
+				s.op_plan.append(Vector2(a[87 + 2 * k], a[88 + 2 * k]))
+		s.op_age = a[99]
 	var n := int(a[7])
 	for i in n:
 		var b := header + i * stride
@@ -133,6 +149,9 @@ static func from_packed(a: PackedFloat32Array, names: PackedStringArray) -> Perc
 			o["z_plane"] = a[b + 23]
 			o["z_size"] = a[b + 24]
 			o["box"] = Rect2(a[b + 25], a[b + 26], a[b + 27] - a[b + 25], a[b + 28] - a[b + 26])
+			o["size"] = Vector3(a[b + 6], a[b + 7], a[b + 5])  # width, height, length (m)
+		if ver >= 7:
+			o["heading"] = a[b + 29]  # ego frame, 0 = facing our way, + = right; NAN = unknown
 		s.objects.append(o)
 	return s
 

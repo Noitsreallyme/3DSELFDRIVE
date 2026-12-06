@@ -5,7 +5,9 @@ import org.json.JSONObject
 import java.nio.ByteBuffer
 
 /** One raw detection in upright camera-frame pixels. */
-data class Det(val x1: Float, val y1: Float, val x2: Float, val y2: Float, val score: Float, val cls: Int)
+data class Det(val x1: Float, val y1: Float, val x2: Float, val y2: Float, val score: Float, val cls: Int,
+               /** observed yaw (rad) and log(size / class prior) L, W, H from the 3D heads; NaN if the model has none */
+               val alpha: Float = Float.NaN, val dl: Float = Float.NaN, val dw: Float = Float.NaN, val dh: Float = Float.NaN)
 
 class DetectResult(val dets: List<Det>, val inferMs: Float, val gpu: Boolean)
 
@@ -48,8 +50,8 @@ class Detector(private val assets: AssetManager, useGpu: Boolean = true, private
         if (f.size < 3) return DetectResult(emptyList(), 0f, false)
         val n = f[2].toInt()
         val dets = List(n) { i ->
-            val o = 3 + 6 * i
-            Det(f[o], f[o + 1], f[o + 2], f[o + 3], f[o + 4], f[o + 5].toInt())
+            val o = 3 + 10 * i
+            Det(f[o], f[o + 1], f[o + 2], f[o + 3], f[o + 4], f[o + 5].toInt(), f[o + 6], f[o + 7], f[o + 8], f[o + 9])
         }
         return DetectResult(dets, f[0], f[1] > 0.5f)
     }

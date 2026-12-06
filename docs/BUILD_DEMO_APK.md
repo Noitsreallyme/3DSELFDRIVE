@@ -46,6 +46,12 @@ If the export complains about the preset, open the project in the editor once (P
 Android), check: Gradle build on, arm64-v8a, Camera + Access Fine/Coarse Location permissions,
 debug keystore set in Editor Settings > Export > Android; then rerun the export command.
 
+### Optional models (put in android/models/ before step 2)
+- Lane model: `sdlane-int8.ncnn.param/.bin` + `sdlane.json` from the pod's deploy_lanes/.
+- comma.ai openpilot: `python tools/openpilot/prepare_openpilot.py --out android/models` (needs
+  `pip install onnx onnxruntime numpy`; downloads ~70 MB from openpilot's LFS store, checks SHA-256).
+Without them the app runs without lanes / openpilot (DEBUG shows "not installed").
+
 ## 4. Install
 ```bash
 adb install -r build/SDViz-debug.apk

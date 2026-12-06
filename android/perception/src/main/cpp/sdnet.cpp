@@ -111,6 +111,12 @@ std::vector<Detection> SDNet::detect(const unsigned char* rgba, int w, int h, in
                 d.y2 = std::min((float)uh, (cy + bh / 2) / scale);
                 d.score = v;
                 d.cls = c;
+                if (out.c >= nc_ + 9) {  // 3D heads: (sin, cos) of alpha, then log size ratios
+                    d.alpha = std::atan2(((const float*)out.channel(nc_ + 4))[i], ((const float*)out.channel(nc_ + 5))[i]);
+                    d.dl = ((const float*)out.channel(nc_ + 6))[i];
+                    d.dw = ((const float*)out.channel(nc_ + 7))[i];
+                    d.dh = ((const float*)out.channel(nc_ + 8))[i];
+                }
                 dets.push_back(d);
             }
         }

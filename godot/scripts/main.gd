@@ -147,6 +147,15 @@ func _on_state(s: PerceptionFrame) -> void:
 			a.setup(id, cls, _off_mat)
 			_actors[id] = a
 		a.set_observation(p, cls, now, s.time_s, s.speed_mps)
+		var ar := NAN
+		if o.has("box"):
+			var bx: Rect2 = o["box"]
+			if bx.size.y > 0.0:
+				ar = bx.size.x * s.aspect / bx.size.y
+		# the shape guess only for whole boxes (a box cut by the frame edge says nothing about yaw)
+		if o.has("box") and ((o["box"] as Rect2).position.x < 0.01 or (o["box"] as Rect2).end.x > 0.99):
+			ar = NAN
+		a.set_cues(float(o.get("heading", NAN)), ar if source.live else NAN, o.get("size", Vector3.ZERO) if not is_nan(float(o.get("heading", NAN))) else Vector3.ZERO)
 	_alerts(s, now)
 	if not source.live or source.seconds_since_frame() < 1.5:
 		hud.set_camera(s.cam_state, s.cam_reason)

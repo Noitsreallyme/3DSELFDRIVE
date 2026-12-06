@@ -34,6 +34,9 @@ var _hist: Array = []           # [[t, over-ground position]] for the last ~2 s
 var _move_votes := 0
 var _moving := false
 var _flip_votes := 0
+var _cue_yaw := NAN             # heading from the detector's yaw head or the box-shape guess (Godot yaw)
+var _cue_votes := 0
+var _sized := false
 var cls_mismatch := 0           # frames in a row the detector called it another family
 const MOVERS := ["car", "truck", "bus", "motorcycle", "bicycle", "person"]
 
@@ -162,6 +165,91 @@ func set_observation(pos: Vector3, c: String, now: float, t := -1.0, ego_speed :
 			return
 	_flip_votes = 0
 	_yaw_goal = cur + angle_difference(cur, cand) * 0.5
+
+
+## Orientation cues for objects that are not (yet) seen moving:
+## heading_ego: from the detector's 3D yaw head (ego frame, 0 = facing our way, + = right), NAN if none;
+## box_ar: box width / height in pixels, for the shape guess when there is no yaw head;
+## size: (width, height, length) in m from the size head (picks Sedan vs SUV, Pickup vs Box truck).
+func set_cues(heading_ego: float, box_ar: float, size := Vector3.ZERO) -> void:
+	var fam := family(cls)
+	if not fam in ["car", "truck", "bus", "motorcycle", "bicycle"]:
+		return
+	if size != Vector3.ZERO and not _sized and _appear < 0.5:
+		_sized = true
+		_pick_variant(fam, size)
+	var goal := NAN
+	if not is_nan(heading_ego):
+		goal = PI - heading_ego  # ego heading -> Godot yaw (models face +Z; PI = facing away from us)
+	elif not is_nan(box_ar) and fam in ["car", "truck", "bus"]:
+		goal = _shape_yaw(box_ar)
+	if is_nan(goal):
+		return
+	# hysteresis: a new cue must hold for a few frames before the car turns
+	if is_nan(_cue_yaw) or absf(angle_difference(_cue_yaw, goal)) < deg_to_rad(20.0):
+		_cue_yaw = goal if is_nan(_cue_yaw) else _cue_yaw + angle_difference(_cue_yaw, goal) * 0.2
+		_cue_votes = 0
+	else:
+		_cue_votes += 1
+		if _cue_votes >= 5:
+			_cue_yaw = goal
+			_cue_votes = 0
+	if not _moving:
+		_yaw_goal = _cue_yaw
+
+
+## Box-shape guess (until the yaw head is trained): how wide the box is for its height tells how
+## much of the car's side we see. alpha (observed yaw) from width/height = (L|sin a| + W|cos a|) / H,
+## then heading = alpha + ray angle, choosing the sign/direction closest to parallel with our road
+## (parked and passing cars mostly are). A side-on car parked across a driveway comes out sideways.
+func _shape_yaw(box_ar: float) -> float:
+	var fam := family(cls)
+	var L := 4.5; var W := 1.85; var H := 1.5
+	if fam == "truck":
+		L = 7.5; W = 2.5; H = 3.2
+	elif fam == "bus":
+		L = 12.0; W = 2.55; H = 3.2
+	var a := 0.0
+	var best := 1e9
+	for i in 68:  # 0..67 deg, where width/height is monotonic
+		var t := deg_to_rad(float(i))
+		var r := (L * sin(t) + W * cos(t)) / H
+		if absf(r - box_ar) < best:
+			best = absf(r - box_ar)
+			a = t
+	var theta := atan2(target.x, -target.z)  # ray angle in the ego frame (x right, z forward)
+	var pick := NAN
+	var pd := 1e9
+	for cand in [theta + a, theta - a]:
+		var d := absf(angle_difference(0.0, cand))
+		var d2 := absf(angle_difference(PI, cand))
+		if minf(d, d2) < pd:
+			pd = minf(d, d2)
+			pick = cand if d <= d2 else cand + PI  # keep the 'facing our way' representative
+	if pick > PI:
+		pick -= TAU
+	# heading psi (ego) -> Godot yaw; for the 180-degree twin prefer facing away (we can't tell front/back)
+	var psi: float = wrapf(pick, -PI, PI)
+	if absf(psi) > PI / 2.0:
+		psi = wrapf(psi + PI, -PI, PI)
+	return PI - psi
+
+
+func _pick_variant(fam: String, size: Vector3) -> void:
+	var path := ""
+	if fam == "car":
+		path = "res://models/SUV.glb" if size.y > 1.62 else "res://models/Sedan.glb"
+	elif fam == "truck":
+		path = "res://models/BoxTruck.glb" if size.z > 6.5 or size.y > 2.6 else "res://models/Pickup.glb"
+	if path == "" or not ResourceLoader.exists(path):
+		return
+	var rot := _model.rotation if _model else Vector3(0, PI, 0)
+	if _model:
+		_model.queue_free()
+	var scene: PackedScene = load(path)
+	_model = scene.instantiate()
+	_model.rotation = rot
+	add_child(_model)
 
 
 func set_light_state(c: String) -> void:

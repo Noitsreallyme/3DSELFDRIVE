@@ -27,4 +27,5 @@ func _get_android_dependencies(platform: EditorExportPlatform, debug: bool) -> P
 		"androidx.camera:camera-camera2:%s" % CAMERAX,
 		"androidx.camera:camera-lifecycle:%s" % CAMERAX,
 		"androidx.core:core-ktx:1.15.0",
+		"com.microsoft.onnxruntime:onnxruntime-android:1.28.0",
 	])

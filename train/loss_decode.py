@@ -24,15 +24,30 @@ def gather(feat: torch.Tensor, ind: torch.Tensor) -> torch.Tensor:
     return f.gather(1, ind.unsqueeze(2).expand(-1, -1, C))
 
 
-def sdnet_loss(out, tgt, w_hm=1.0, w_wh=0.5, w_off=1.0):
-    hm, wh, off = out
-    l_hm = focal_loss(hm, tgt["hm"])
-    m = tgt["mask"].unsqueeze(2)
-    n = m.sum().clamp(min=1)
-    l_wh = (F.l1_loss(gather(wh, tgt["ind"]).float(), tgt["wh"], reduction="none") * m).sum() / n
-    l_off = (F.l1_loss(torch.sigmoid(gather(off, tgt["ind"]).float()), tgt["off"], reduction="none") * m).sum() / n
-    total = w_hm * l_hm + w_wh * l_wh + w_off * l_off
-    return total, {"hm": l_hm.item(), "wh": l_wh.item(), "off": l_off.item()}
+def sdnet_loss(out, tgt, w_hm=1.0, w_wh=0.5, w_off=1.0, w_rot=1.0, w_dim=1.0, only3d=False):
+    """only3d: train just the 3D heads (rot/dim) on 3D-labeled data; the 2D losses are skipped so a
+    dataset with partial 2D labels (no traffic lights etc.) can't teach the detector to miss things."""
+    hm, wh, off = out[:3]
+    parts = {}
+    total = hm.new_zeros((), dtype=torch.float32)
+    if not only3d:
+        l_hm = focal_loss(hm, tgt["hm"])
+        m = tgt["mask"].unsqueeze(2)
+        n = m.sum().clamp(min=1)
+        l_wh = (F.l1_loss(gather(wh, tgt["ind"]).float(), tgt["wh"], reduction="none") * m).sum() / n
+        l_off = (F.l1_loss(torch.sigmoid(gather(off, tgt["ind"]).float()), tgt["off"], reduction="none") * m).sum() / n
+        total = total + w_hm * l_hm + w_wh * l_wh + w_off * l_off
+        parts.update(hm=l_hm.item(), wh=l_wh.item(), off=l_off.item())
+    if len(out) >= 5 and "m3d" in tgt:
+        rot, dim = out[3], out[4]
+        m3 = tgt["m3d"].unsqueeze(2)
+        n3 = m3.sum()
+        if float(n3) > 0:
+            l_rot = (F.l1_loss(gather(rot, tgt["ind"]).float(), tgt["rot"], reduction="none") * m3).sum() / n3
+            l_dim = (F.l1_loss(gather(dim, tgt["ind"]).float(), tgt["dim"], reduction="none") * m3).sum() / n3
+            total = total + w_rot * l_rot + w_dim * l_dim
+            parts.update(rot=l_rot.item(), dim=l_dim.item())
+    return total, parts
 
 
 @torch.no_grad()

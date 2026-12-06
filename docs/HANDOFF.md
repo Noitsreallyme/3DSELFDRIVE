@@ -10,7 +10,7 @@ from random init. Open-source plumbing (PyTorch, NCNN, Godot, Blender) is fine; 
 ```
 phone camera (CameraX, Kotlin)
   -> CameraHealth (luma, sharpness, fps, thermal)          -> "CAMERA SYSTEM DEGRADED / OFFLINE" alert
-  -> Detector: SDNet via NCNN (C++/JNI, Vulkan GPU or CPU)  -> boxes for 20 classes
+  -> Detector: SDNet via NCNN (C++/JNI, Vulkan GPU or CPU)  -> boxes for 12 classes
   -> Tracker (IoU + Kalman-ish smoothing, ids)
   -> Lift: 2D box -> 3D position (road-plane + size-prior fusion, uses Calibration + IMU pitch/roll)
   -> Odometry (GPS speed, fallback speed from static objects), Horizon (IMU gravity pitch/roll, gyro yaw)
@@ -20,6 +20,7 @@ phone camera (CameraX, Kotlin)
 ```
 
 Product rules the owner set (keep them):
+- comma.ai's openpilot model was added on the owner's request (reverses an earlier "no comma" rule).
 - Phone version does NOT predict or draw other cars' future motion (`predictOthers=false`). Only our own
   path is drawn (the blue ribbon). Motion prediction for others exists in code for a later version.
 - The car learns from how you drive (EgoLearner), using GPS + IMU.
@@ -32,7 +33,7 @@ Product rules the owner set (keep them):
 
 | Path | What |
 |---|---|
-| `configs/classes.yaml` | the 20 detector classes (car, truck, bus, person, bicycle, motorcycle, tl_red/yellow/green/off, stop_sign, cone, ...) |
+| `configs/classes.yaml` | the 12 detector classes (car, truck, bus, person, bicycle, motorcycle, tl_red/yellow/green/off, stop_sign, cone, ...) |
 | `data/` | dataset converters: `convert_public.py` (BDD100K → our format), `convert_lanes.py` (BDD lanes → SDLane v2 labels + stats), `build_dataset.py`, `shrink.py` (pre-resize JPEGs), `tl_color.py`, `autolabel.py` (own footage → CVAT), `extract_frames.py`, `common.py` |
 | `train/` | `model.py` (SDNet, CenterNet-style), `train.py`, `dataset.py`, `loss_decode.py`, `gpu_aug.py` (GPU mosaic/aug), `lane_model.py` + `train_lanes.py` + `lane_data.py` (SDLane v2) |
 | `export/` | `export.py` (PyTorch → NCNN, writes `deploy/`), `export_lanes.py`, `quantize.sh` (INT8), `check_quant.py` (per-class INT8 vs fp32), `keep_heads_fp32.py` |
@@ -49,7 +50,7 @@ Product rules the owner set (keep them):
 
 ## 3. Models
 
-- **SDNet** (detector): CenterNet-style, heatmap + size + offset heads, 20 classes, input 320 px for the A16
+- **SDNet** (detector): CenterNet-style, heatmap + size + offset heads, 12 classes, input 320 px for the A16
   (416 for faster phones). Trained in two stages: A = public data (BDD100K) from random init, B = optional
   fine-tune on the owner's own footage.
 - **SDLane v2** (lanes): row-anchor model with 6 slots (4 lane lines + left/right curb), 7 line types + none
@@ -135,6 +136,41 @@ automatically.
 
 **Rebuild the APK with new models:** copy into `android/models/` as above, then section 6 below.
 
+## 4c. Car orientation + 3D size (detector yaw/size heads, Zenseact data)
+
+The detector has two small extra heads: observed yaw (sin, cos) and 3D size (log ratio to the class
+prior). They are trained ONLY on 3D-labeled data with everything else frozen, so 2D detection is not
+touched. Data: Zenseact Open Dataset (CC BY-SA 4.0, commercial use OK). **The owner must request a
+download link at zod.zenseact.com** (free, by form). Then on the pod:
+```bash
+pip install "zod[cli]" pyquaternion
+zod download -y --url="<link from Zenseact>" --output-dir=/workspace/data/zod --subset=frames --version=full \
+    --no-lidar --no-oxts --no-vehicle-data --no-dnat
+python data/convert_zod.py --root /workspace/data/zod --version full --out /workspace/data/public/zod
+python data/build_dataset.py --public /workspace/data/public/zod --out /workspace/data/ds_zod --val 0.05
+python train/train.py --data /workspace/data/ds_zod/data.yaml --init runs/stageA/best.pt --only-3d \
+    --imgsz 320 --batch 96 --epochs 30 --out runs/stage3d > logs/det3d.log 2>&1
+python export/export.py runs/stage3d/best.pt --out deploy --imgsz 320   # prints "3D heads: exported"
+```
+`best.pt` of an --only-3d run = its newest epoch (2D mAP can't change). Watch `rot=` and `dim=` in the
+log fall. The phone uses them automatically when present (sdnet.json has3d; C++ checks the channel
+count): parked and side-on cars get their real heading, sizes pick Sedan/SUV/Pickup/Box truck, and
+distance + self-calibration use each car's predicted height. Until then a box-shape guess turns
+side-on cars (godot/scripts/actor.gd _shape_yaw).
+
+## 4d. comma.ai openpilot model (lanes, road edges, lead, path)
+
+MIT-licensed, not trained by us (owner's choice). On the Mac (it can reach Hugging Face):
+```bash
+pip install onnx onnxruntime numpy
+python tools/openpilot/prepare_openpilot.py --out android/models   # downloads, verifies SHA-256, writes op_driving.json, benchmarks
+```
+It ships as an asset (~70 MB) and runs with ONNX Runtime on its own thread (OpenpilotModel.kt;
+inputs warped from our one camera into comma's road + wide frames by cpp/opwarp.cpp). DEBUG >
+MODELS turns it off or caps its rate. Its lane/edge geometry is fused with our lane model's paint
+types (Perception.fuseLanes); its lead and plan show in DEBUG. Expected ~7-12 Hz on the A16.
+Not verified on a device yet; host test: android/hosttest/openpilot/run.sh.
+
 ## 5. Data and licenses
 
 - BDD100K (images, boxes, lane polylines) is the main training set. Its license is research / non-profit
@@ -161,7 +197,7 @@ Known gotchas:
 - File transfer limit of ~20 MiB between assistant sessions / project files: move models via git, the pod,
   or directly on the Mac rather than through chat attachments.
 - Godot↔Kotlin pack format must match: `SceneState.pack()` in Perception.kt and `perception_frame.gd`
-  (currently v6: header 82 floats incl. 6 lane slots, 29 per object). Bump both together.
+  (currently v7: header 100 floats incl. lanes + openpilot, 30 per object incl. heading). Bump both together.
 
 ## 7. Distance / calibration math
 

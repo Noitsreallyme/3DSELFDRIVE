@@ -42,6 +42,15 @@ class Lift(private val names: List<String>) {
 
     fun prior(cls: Int): Prior = priors[names.getOrNull(cls)] ?: fallback
 
+    /** This object's size: the class prior, scaled by the detector's 3D size head when it has one
+     *  (clamped to a sane range, so one odd frame can't make a 10 m tall car). */
+    fun size(t: Track): Prior {
+        val p = prior(t.cls)
+        if (t.dl.isNaN() || p.mountHeight > 0f) return p
+        fun f(v: Float) = kotlin.math.exp(v.coerceIn(-0.7f, 0.7f))
+        return Prior(p.length * f(t.dl), p.width * f(t.dw), p.height * f(t.dh), p.mountHeight)
+    }
+
     /**
      * Unit-free ray for pixel (px, py) in the *level* ego frame (y up),
      * after undoing camera roll and pitch.
@@ -66,7 +75,7 @@ class Lift(private val names: List<String>) {
      * or null when it can't be placed (e.g. box above the horizon with no prior).
      */
     fun place(t: Track, c: Calibration, pitch: Float, roll: Float): FloatArray? {
-        val p = prior(t.cls)
+        val p = size(t)
         val boxH = t.y2 - t.y1
         val cxPix = (t.x1 + t.x2) / 2
 
@@ -100,7 +109,10 @@ class Lift(private val names: List<String>) {
         val x = r[0] / r[2] * z + c.lateralOffset
         val y = if (p.mountHeight > 0f) p.mountHeight else p.height / 2
         // the box face we see is the near side: move to the footprint center
-        val zc = z + if (p.mountHeight > 0f) 0f else p.length / 2
+        // (with a known yaw: half the footprint's extent along our line of sight)
+        val a = t.alpha
+        val half = if (a.isNaN()) p.length / 2 else (p.length * abs(cos(a)) + p.width * abs(sin(a))) / 2
+        val zc = z + if (p.mountHeight > 0f) 0f else half
         // + diagnostics for the debug menu: the two independent distance estimates
         return floatArrayOf(x, y, zc, zPlane, zSize)
     }

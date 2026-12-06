@@ -156,7 +156,7 @@ def evaluate(model, loader, device, nc, asm=None) -> tuple[float, np.ndarray]:
     for batch in loader:
         x, t = to_device(batch, device, asm)
         t = {k: v.cpu() for k, v in t.items()}
-        hm, wh, off = model(x)
+        hm, wh, off = model(x)[:3]
         out = decode(torch.sigmoid(hm.float()), wh.float(), torch.sigmoid(off.float()), stride=model.stride)
         dets += out
         for g, n in zip(t["gt"].numpy(), t["ngt"].numpy()):
@@ -188,6 +188,9 @@ def main() -> int:
     ap.add_argument("--gpu-mem", type=float, default=0.0, help="cap this process at this fraction of VRAM (0 = no cap)")
     ap.add_argument("--device", default="cuda" if torch.cuda.is_available() else "cpu")
     ap.add_argument("--init", type=Path, default=None, help="our own earlier checkpoint to start from")
+    ap.add_argument("--only-3d", action="store_true",
+                    help="train only the 3D heads (yaw + size) on 3D-labeled data (data/convert_zod.py); "
+                         "everything else frozen, so 2D detection is unchanged. Use with --init.")
     ap.add_argument("--eval-every", type=int, default=5)
     ap.add_argument("--max-iters", type=int, default=0, help="debug: stop each epoch after N iters")
     args = ap.parse_args()
@@ -229,8 +232,14 @@ def main() -> int:
         model.load_state_dict(sd, strict=False)
         print(f"init from {args.init}: {len(sd)}/{len(own)} tensors")
 
+    if args.only_3d:
+        for n_, p in model.named_parameters():
+            p.requires_grad = n_.startswith(("rot.", "dim."))
+        print("training only the 3D heads (rot, dim); backbone/neck/2D heads frozen")
     decay, no_decay = [], []
     for n_, p in model.named_parameters():
+        if not p.requires_grad:
+            continue
         (no_decay if p.ndim <= 1 else decay).append(p)
     opt = torch.optim.AdamW([{"params": decay, "weight_decay": args.wd},
                              {"params": no_decay, "weight_decay": 0.0}], lr=args.lr)
@@ -248,7 +257,11 @@ def main() -> int:
     ema = EMA(model)
     fwd = maybe_compile(model, args.compile, dev)
     args.out.mkdir(parents=True, exist_ok=True)
-    meta = {"names": names, "imgsz": args.imgsz, "width": args.width, "stride": SDNet.stride}
+    init_has3d = False
+    if args.init:
+        init_has3d = bool(torch.load(args.init, map_location="cpu").get("meta", {}).get("has3d", False))
+    meta = {"names": names, "imgsz": args.imgsz, "width": args.width, "stride": SDNet.stride,
+            "has3d": bool(args.only_3d or init_has3d)}
     (args.out / "meta.json").write_text(json.dumps(meta, indent=2))
 
     best, step = -1.0, 0
@@ -269,7 +282,7 @@ def main() -> int:
             prof.mark(it, "GPU image build")
             with torch.autocast(dev.type, dtype=torch.float16, enabled=use_amp):
                 out = fwd(x)
-            loss, parts = sdnet_loss(out, t)
+            loss, parts = sdnet_loss(out, t, only3d=args.only_3d)
             opt.zero_grad(set_to_none=True)
             scaler.scale(loss).backward()
             scaler.unscale_(opt)
@@ -284,7 +297,7 @@ def main() -> int:
             prof.mark(it, "train step")
             prof.end_iter(it, args.batch)
         n = max(1, it + 1 if not args.max_iters else min(it + 1, args.max_iters))
-        if float(run.get("pos", 0)) == 0:
+        if float(run.get("pos", 0)) == 0 and not args.only_3d:
             raise SystemExit("ERROR: an entire epoch had zero object centers; labels are not reaching the loss.")
         run.pop("pos", None)
         msg = " ".join(f"{k}={v / n:.3f}" for k, v in run.items())
@@ -292,6 +305,8 @@ def main() -> int:
 
         ck = {"model": ema.m.state_dict(), "meta": meta, "epoch": epoch + 1}
         torch.save(ck, args.out / "last.pt")
+        if args.only_3d:  # 2D mAP can't change here; the newest 3D heads are the best ones
+            torch.save(ck, args.out / "best.pt")
         if (epoch + 1) % args.eval_every == 0 or epoch + 1 == args.epochs:
             m50, aps = evaluate(ema.m, vl, dev, nc, asm)
             per = " ".join(f"{names[i]}={a:.2f}" for i, a in enumerate(aps) if not np.isnan(a))

@@ -100,6 +100,18 @@ class SDVizPlugin(godot: Godot) : GodotPlugin(godot) {
     @UsedByGodot
     fun setAutoCalibration(height: Boolean, pitch: Boolean) { perception?.setAuto(height, pitch) }
 
+    /** comma.ai openpilot model on/off (DEBUG menu). */
+    @UsedByGodot
+    fun setOpenpilot(on: Boolean) { perception?.openpilot?.enabled = on }
+
+    /** Max runs per second for the openpilot model (it's the heaviest net; lower = cooler phone). */
+    @UsedByGodot
+    fun setOpenpilotRate(hz: Float) { perception?.openpilot?.minInterval = 1.0 / hz.coerceIn(0.5f, 20f) }
+
+    /** Lane model on/off (DEBUG menu). */
+    @UsedByGodot
+    fun setLanes(on: Boolean) { perception?.lanesEnabled = on }
+
     /** Current calibration as JSON (focal, principal point, height, pitch offset, focal source). */
     @UsedByGodot
     fun getCalibration(): String = perception?.calibration?.toJson() ?: ""

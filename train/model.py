@@ -103,6 +103,10 @@ class SDNet(nn.Module):
         self.hm = head(neck_ch, nc, bias=-2.19)  # prior p=0.1 so focal loss starts stable
         self.wh = head(neck_ch, 2)
         self.off = head(neck_ch, 2)
+        # 3D heads (trained from Zenseact Open Dataset 3D boxes, see data/convert_zod.py):
+        # rot = (sin, cos) of the observed yaw alpha; dim = log(size / class prior) for L, W, H
+        self.rot = head(neck_ch, 2)
+        self.dim = head(neck_ch, 3)
         # Normalization is part of the network, so training and the phone both feed raw RGB 0..255.
         self.register_buffer("in_scale", torch.tensor([1 / (255.0 * s) for s in STD]).view(1, 3, 1, 1))
         self.register_buffer("in_shift", torch.tensor([-m / s for m, s in zip(MEAN, STD)]).view(1, 3, 1, 1))
@@ -110,17 +114,22 @@ class SDNet(nn.Module):
     def forward(self, x):
         """x: RGB float 0..255, [B,3,S,S]."""
         f = self.neck(self.backbone(x * self.in_scale + self.in_shift))
-        return self.hm(f), self.wh(f), self.off(f)
+        return self.hm(f), self.wh(f), self.off(f), self.rot(f), self.dim(f)
 
 
 class ExportWrapper(nn.Module):
     """What ships to the phone: takes RGB float 0..255, returns one tensor
-    [1, nc+4, H/4, W/4] = sigmoid(hm) | log_wh | sigmoid(off)."""
+    [1, nc+4, H/4, W/4] = sigmoid(hm) | log_wh | sigmoid(off), and with3d: + rot (sin, cos) | dim (3)
+    = nc+9 channels (the phone checks the channel count)."""
 
-    def __init__(self, model: SDNet):
+    def __init__(self, model: SDNet, with3d: bool = False):
         super().__init__()
         self.model = model
+        self.with3d = with3d
 
     def forward(self, x):
-        hm, wh, off = self.model(x)
-        return torch.cat([torch.sigmoid(hm), wh, torch.sigmoid(off)], 1)
+        hm, wh, off, rot, dim = self.model(x)
+        parts = [torch.sigmoid(hm), wh, torch.sigmoid(off)]
+        if self.with3d:
+            parts += [rot, dim]
+        return torch.cat(parts, 1)

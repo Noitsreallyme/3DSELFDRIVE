@@ -6,6 +6,8 @@
 | BDD100K toolkit code (github.com/bdd100k/bdd100k) | not used (we wrote our own converters) | BSD 3-Clause | yes |
 | TuSimple lane benchmark (optional) | lane training | check before use | check before use |
 | Your own dashcam footage, labeled by you | stage B fine-tune | yours | yes |
+| Zenseact Open Dataset (ZOD Frames), zod.zenseact.com (access on request) | detector yaw + 3D size heads (data/convert_zod.py) | CC BY-SA 4.0 (data); devkit MIT | **yes**, with attribution; share-alike applies to the data and adaptations of it; Zenseact's privacy notice must accompany public display; "not intended for military use" |
+| comma.ai openpilot driving model (driving_supercombo.onnx) | lanes, road edges, lead car, path on the phone (tools/openpilot/prepare_openpilot.py) | MIT (openpilot repo) | yes, keep the MIT notice; not trained by us (the owner chose to add it) |
 
 The BDD100K data license (doc/source/license.rst in the toolkit repo) grants use "for educational,
 research, and not-for-profit purposes, without fee"; commercial rights are granted only to BDD and

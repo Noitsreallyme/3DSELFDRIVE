@@ -18,6 +18,19 @@ class Track(
     var misses = 0
     val confirmed get() = hits >= 3
     private val votes = HashMap<Int, Float>()
+    /** smoothed observed yaw (as a unit vector, so it averages across +-180) and size ratios; NaN = no 3D */
+    var aSin = Float.NaN; var aCos = Float.NaN
+    var dl = Float.NaN; var dw = Float.NaN; var dh = Float.NaN
+    val alpha get() = if (aSin.isNaN()) Float.NaN else kotlin.math.atan2(aSin, aCos)
+
+    fun update3d(d: Det) {
+        if (d.alpha.isNaN()) return
+        val s = kotlin.math.sin(d.alpha); val c = kotlin.math.cos(d.alpha)
+        if (aSin.isNaN()) { aSin = s; aCos = c; dl = d.dl; dw = d.dw; dh = d.dh; return }
+        val k = 0.25f
+        aSin += k * (s - aSin); aCos += k * (c - aCos)
+        dl += k * (d.dl - dl); dw += k * (d.dw - dw); dh += k * (d.dh - dh)
+    }
 
     fun predict() {
         x1 += vx1; y1 += vy1; x2 += vx2; y2 += vy2
@@ -36,6 +49,7 @@ class Track(
         for (k in votes.keys.toList()) votes[k] = votes[k]!! * 0.8f
         votes[d.cls] = (votes[d.cls] ?: 0f) + d.score
         cls = votes.maxByOrNull { it.value }!!.key
+        update3d(d)
     }
 }
 
@@ -71,7 +85,7 @@ class Tracker(
         }
         for (t in unmatched) t.misses++
         tracks.removeAll { it.misses > maxMisses || (!it.confirmed && it.misses > 1) }
-        for (d in newbies) tracks.add(Track(nextId++, d.x1, d.y1, d.x2, d.y2, d.cls, d.score))
+        for (d in newbies) tracks.add(Track(nextId++, d.x1, d.y1, d.x2, d.y2, d.cls, d.score).also { it.update3d(d) })
         return tracks.filter { it.confirmed && it.misses <= 2 }
     }
 

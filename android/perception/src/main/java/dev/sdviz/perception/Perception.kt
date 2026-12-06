@@ -36,6 +36,9 @@ data class Object3D(
     val pred: Prediction? = null,
     /** distance diagnostics: ground-plane estimate and size-prior estimate (m, NaN = none) */
     val zPlane: Float = Float.NaN, val zSize: Float = Float.NaN,
+    /** heading over the ground, ego frame: 0 = facing the way we face, + = turned right (rad); NaN = unknown.
+     *  From the detector's yaw head: heading = observed yaw + ray angle to the object. */
+    val heading: Float = Float.NaN,
 )
 
 data class SceneState(
@@ -63,22 +66,29 @@ data class SceneState(
     val camHeight: Float = 0f, val pitchOffsetDeg: Float = 0f, val focalSource: Int = 0,
     /** lane model present on this phone, and what it currently sees (null = nothing / not run) */
     val lanesAvailable: Boolean = false, val lanes: LaneState? = null,
+    /** openpilot model: 0 not installed, 1 running, 2 switched off, 3 error; ms per run; seconds since its last result */
+    val opState: Int = 0, val opMs: Float = 0f, val opAge: Float = Float.NaN,
+    /** its lead car (probability, ahead m, lateral m + = right) and planned path (x right, z fwd at 0.5..3 s) */
+    val opLead: FloatArray? = null, val opPlan: FloatArray? = null,
 ) {
     /**
-     * Flat packing for the Godot bridge (one PackedFloat32Array per frame), version 6:
-     * header (82): [6, timeMs/1000, inferMs, gpu, fps, pitchDeg, rollDeg, n, speed, predAde, predFde, predN,
+     * Flat packing for the Godot bridge (one PackedFloat32Array per frame), version 7:
+     * header (100): [7, timeMs/1000, inferMs, gpu, fps, pitchDeg, rollDeg, n, speed, predAde, predFde, predN,
      *               camState, camReason, 6 x (egoX, egoZ) (NaN = unknown), learnedKm, egoErr, egoErrPhysics,
      *               recording, horizonY, pitchTotalDeg, focalPx, camHeight, pitchOffsetDeg, focalSource, frameW/frameH,
      *               lanesAvailable, 6 slots x (conf (0 = not seen), type, a, b, c, zNear, zFar), stopLineZ, crosswalkZ]
      *               lane slot: x(z) = a + b z + c z^2 in the ego frame (m); slots 0 left-left, 1 ego-left,
-     *               2 ego-right, 3 right-right, 4 left edge, 5 right edge; NaN z = none
+     *               2 ego-right, 3 right-right, 4 left edge, 5 right edge; NaN z = none,
+     *               opState, opMs, leadProb, leadZ, leadX, 6 x (planX, planZ), opAge]
+     * then n x 30: id, cls, x, y, z, length, width, height, score, vx, vz, 6 x (px, pz), zPlane, zSize,
+     *              box x1, y1, x2, y2 (0..1), heading (rad, ego frame, NaN = unknown)
      * then n x 29: id, cls, x, y, z, length, width, height, score, vx, vz, 6 x (px, pz)  (NaN = no prediction),
      *              zPlane, zSize, box x1, y1, x2, y2 (0..1 of the frame)
      * Must match godot/scripts/perception_frame.gd.
      */
     fun pack(): FloatArray {
         val out = FloatArray(HEADER + objects.size * STRIDE)
-        out[0] = 6f; out[1] = (timeMs % 10_000_000L) / 1000f; out[2] = inferMs; out[3] = if (gpu) 1f else 0f
+        out[0] = 7f; out[1] = (timeMs % 10_000_000L) / 1000f; out[2] = inferMs; out[3] = if (gpu) 1f else 0f
         out[4] = fps; out[5] = pitchDeg; out[6] = rollDeg; out[7] = objects.size.toFloat()
         out[8] = speedMps; out[9] = predAde; out[10] = predFde; out[11] = predN.toFloat()
         out[12] = camState.toFloat(); out[13] = camReason.toFloat()
@@ -94,6 +104,10 @@ data class SceneState(
             out[b + 2] = l.a; out[b + 3] = l.b; out[b + 4] = l.c; out[b + 5] = l.zNear; out[b + 6] = l.zFar
         }
         out[80] = lanes?.stopZ ?: Float.NaN; out[81] = lanes?.crossZ ?: Float.NaN
+        out[82] = opState.toFloat(); out[83] = opMs
+        for (k in 0 until 3) out[84 + k] = opLead?.getOrNull(k) ?: Float.NaN
+        for (k in 0 until 12) out[87 + k] = opPlan?.getOrNull(k) ?: Float.NaN
+        out[99] = opAge
         objects.forEachIndexed { i, o ->
             val b = HEADER + i * STRIDE
             out[b] = o.id.toFloat(); out[b + 1] = o.cls.toFloat()
@@ -105,11 +119,12 @@ data class SceneState(
             out[b + 23] = o.zPlane; out[b + 24] = o.zSize
             val fw = if (frameW > 0) frameW.toFloat() else 1f; val fh = if (frameH > 0) frameH.toFloat() else 1f
             out[b + 25] = o.bx1 / fw; out[b + 26] = o.by1 / fh; out[b + 27] = o.bx2 / fw; out[b + 28] = o.by2 / fh
+            out[b + 29] = o.heading
         }
         return out
     }
 
-    companion object { const val HEADER = 82; const val STRIDE = 29 }
+    companion object { const val HEADER = 100; const val STRIDE = 30 }
 }
 
 /**
@@ -169,6 +184,9 @@ class Perception(
     private var lastYaw = 0.0
     private var lastYawT = 0.0
     var lanesEnabled = true
+    /** comma.ai openpilot driving model (optional asset), loaded in the background at start */
+    @Volatile var openpilot: OpenpilotModel? = null; private set
+    @Volatile private var opLoading = false
     private val horizon = Horizon(ctx) { displayRotation() }
     private val odometry = Odometry(ctx)
     private val health = CameraHealth(ctx)
@@ -202,6 +220,10 @@ class Perception(
     /** Bind the camera to `owner`. Pass a Preview use case to also show the live feed (2D app). */
     @OptIn(ExperimentalCamera2Interop::class)
     fun start(owner: LifecycleOwner, preview: Preview? = null) {
+        if (openpilot == null && !opLoading) {
+            opLoading = true
+            Thread({ openpilot = try { OpenpilotModel(ctx.assets) } catch (t: Throwable) { null } }, "op-load").start()
+        }
         horizon.start()
         odometry.start()
         val future = ProcessCameraProvider.getInstance(ctx)
@@ -228,6 +250,7 @@ class Perception(
     }
 
     fun stop() {
+        openpilot?.close(); openpilot = null; opLoading = false
         horizon.stop()
         odometry.stop()
         stopRecording()
@@ -312,15 +335,23 @@ class Perception(
                 val s = smooth.getOrPut(t.id) { p.copyOf() }
                 // distance gets more smoothing than lateral position (it's the noisier axis)
                 s[0] += 0.5f * (p[0] - s[0]); s[1] = p[1]; s[2] += 0.3f * (p[2] - s[2])
-                val pr = lift.prior(t.cls)
+                val pr = lift.size(t)
+                val a = t.alpha
+                val hd = if (a.isNaN()) Float.NaN else (a + kotlin.math.atan2(s[0], s[2])).let { kotlin.math.atan2(kotlin.math.sin(it), kotlin.math.cos(it)) }
                 Object3D(t.id, t.cls, names[t.cls], s[0], s[1], s[2], pr.length, pr.width, pr.height, t.score,
-                    t.x1, t.y1, t.x2, t.y2, rx = p[0], rz = p[2], pred = preds[t.id], zPlane = p[3], zSize = p[4])
+                    t.x1, t.y1, t.x2, t.y2, rx = p[0], rz = p[2], pred = preds[t.id], zPlane = p[3], zSize = p[4], heading = hd)
             }
 
             val now = System.nanoTime()
             if (lastNs != 0L) fps = 0.9f * fps + 0.1f * (1e9f / (now - lastNs))
             lastNs = now
             health.update(tSec, fps, tracks.map { it.score })
+            // comma's model: start a run if it's idle (warps this frame now, runs on its own thread)
+            val op = openpilot
+            op?.maybeRun(tSec, plane.buffer, image.width, image.height, plane.rowStride, rot, cal, pitch, roll)
+            val opOut = op?.latest?.takeIf { tSec - op.latestT < 0.6 }
+            val lanesNow = fuseLanes(if (lanesEnabled) laneState else null, opOut, cal)
+            val opState = when { op == null -> 0; op.error != null -> 3; !op.available -> 0; !op.enabled -> 2; else -> 1 }
             val state = SceneState(System.currentTimeMillis(), fw, fh, r.inferMs, r.gpu, fps,
                 Math.toDegrees(pitch.toDouble()).toFloat(), Math.toDegrees(roll.toDouble()).toFloat(), objs,
                 yaw, speed,
@@ -331,7 +362,10 @@ class Perception(
                 recorder.recording, odometry.fix,
                 (cal.cy - cal.fy * kotlin.math.tan(pitch)) / fh, Math.toDegrees(pitch.toDouble()).toFloat(), cal.fx,
                 cal.camHeight, cal.pitchOffsetDeg, cal.focalSource,
-                laneDet?.available == true && lanesEnabled, if (lanesEnabled) laneState else null)
+                (laneDet?.available == true && lanesEnabled) || opOut != null, lanesNow,
+                opState, op?.lastMs ?: 0f, if (op != null && op.latestT > 0) (tSec - op.latestT).toFloat() else Float.NaN,
+                opOut?.let { floatArrayOf(it.leadProb, it.leadX, it.leadY + cal.lateralOffset) },
+                opOut?.let { planPoints(it, cal.lateralOffset) })
             lastLead = objs.filter { names[it.cls] in setOf("car", "truck", "bus") && kotlin.math.abs(it.x) < 1.6f }
                 .minByOrNull { it.z }?.let { Pair(it.by2, cal) }
             lastGravityPitch = if (horizon.valid) horizon.pitchRad else 0f
@@ -353,7 +387,9 @@ class Perception(
             if (!AutoCalib.boxOk(t.x1, t.y1, t.x2, t.y2, t.score, fw, fh, roll)) continue
             val cxp = (t.x1 + t.x2) / 2
             val rc = lift.ray(cxp, (t.y1 + t.y2) / 2, cal, g, roll)
-            val zs = cal.fy * AutoCalib.CAR_H / (t.y2 - t.y1) * rc[2]
+            // this car's own height when the detector predicts it (removes the fleet-average scale bias)
+            val carH = if (t.dh.isNaN()) AutoCalib.CAR_H else AutoCalib.CAR_H * kotlin.math.exp(t.dh.coerceIn(-0.4f, 0.4f))
+            val zs = cal.fy * carH / (t.y2 - t.y1) * rc[2]
             val rb = lift.ray(cxp, t.y2, cal, g, roll)
             auto.observeCar(tSec, t.id, kotlin.math.atan(-rb[1] / rb[2]), zs, rc[0] / rc[2] * zs)
         }
@@ -365,6 +401,39 @@ class Perception(
             autoEvidence = auto.evidence)
         if (tSec - autoSavedT > 20.0) { autoSavedT = tSec; Calibration.save(ctx, c) }
         cal0 = c // not the setter: that would restart AutoCalib from its own answer
+    }
+
+    /**
+     * Our lane model + comma's: comma's geometry where it sees a line (trained on far more driving),
+     * our paint type (solid/dashed/double, white/yellow) on top; our lines where comma sees none.
+     */
+    private fun fuseLanes(ours: LaneState?, op: OpParse.Out?, cal: Calibration): LaneState? {
+        if (op == null) return ours
+        val opLines = OpParse.toLanes(op, cal.lateralOffset)
+        val bySlot = HashMap<Int, LaneLine>()
+        ours?.lines?.forEach { bySlot[it.slot] = it }
+        for (l in opLines) {
+            val o = bySlot[l.slot]
+            val type = o?.type ?: if (l.slot >= 4) 0 else 6 // unknown paint: "other" (drawn plain)
+            bySlot[l.slot] = LaneLine(l.slot, type, maxOf(l.conf, o?.conf ?: 0f), l.a, l.b, l.c, l.zNear, l.zFar)
+        }
+        return LaneState(bySlot.values.sortedBy { it.slot }, ours?.stopZ ?: Float.NaN, ours?.crossZ ?: Float.NaN,
+            ours?.vanishY ?: Float.NaN)
+    }
+
+    /** comma's plan at 0.5..3 s as (x right, z forward) pairs */
+    private fun planPoints(o: OpParse.Out, lateral: Float): FloatArray? {
+        val px = o.planX ?: return null; val py = o.planY ?: return null
+        val out = FloatArray(12)
+        for (k in 0 until 6) {
+            val t = 0.5f * (k + 1)
+            var i = 1
+            while (i < OpParse.IDX_N - 1 && OpParse.T_IDXS[i] < t) i++
+            val f = ((t - OpParse.T_IDXS[i - 1]) / (OpParse.T_IDXS[i] - OpParse.T_IDXS[i - 1])).coerceIn(0f, 1f)
+            out[2 * k] = py[i - 1] + f * (py[i] - py[i - 1]) + lateral
+            out[2 * k + 1] = px[i - 1] + f * (px[i] - px[i - 1])
+        }
+        return out
     }
 
     private fun autoPickBackend(ms: Float) {

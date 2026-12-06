@@ -38,8 +38,15 @@ def load_wrapper(ckpt: Path) -> tuple[ExportWrapper, dict]:
     ck = torch.load(ckpt, map_location="cpu")
     meta = ck["meta"]
     model = SDNet(len(meta["names"]), width=meta.get("width", 1.0))
-    model.load_state_dict(ck["model"])
-    return ExportWrapper(model).eval(), meta
+    # older checkpoints have no 3D heads: load what's there, export 2D-only
+    missing, _ = model.load_state_dict(ck["model"], strict=False)
+    bad = [k for k in missing if not k.startswith(("rot.", "dim."))]
+    if bad:
+        raise SystemExit(f"checkpoint is missing {bad[:5]}...")
+    with3d = bool(meta.get("has3d", False)) and not any(k.startswith(("rot.", "dim.")) for k in missing)
+    meta["has3d"] = with3d
+    print(f"3D heads (yaw + size): {'exported' if with3d else 'not in this checkpoint'}")
+    return ExportWrapper(model, with3d=with3d).eval(), meta
 
 
 def main() -> int:
@@ -98,7 +105,9 @@ def main() -> int:
     (args.out / "sdnet.json").write_text(json.dumps({
         "model": "sdnet", "input": "in0", "output": "out0", "imgsz": S, "stride": meta["stride"],
         "pad_value": FILL, "letterbox": "top-left", "pixel": "RGB", "range": "0-255",
-        "layout": {"heatmap": [0, nc], "log_wh": [nc, nc + 2], "offset": [nc + 2, nc + 4]},
+        "layout": {"heatmap": [0, nc], "log_wh": [nc, nc + 2], "offset": [nc + 2, nc + 4],
+                   **({"rot_sin_cos": [nc + 4, nc + 6], "log_dim_ratio": [nc + 6, nc + 9]} if meta.get("has3d") else {})},
+        "has3d": bool(meta.get("has3d", False)),
         "names": meta["names"], "train_mean": MEAN, "train_std": STD,
     }, indent=2))
 

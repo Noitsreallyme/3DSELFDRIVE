@@ -45,7 +45,7 @@ JNIEXPORT jboolean JNICALL Java_dev_sdviz_perception_Detector_nativeLoad(JNIEnv*
     return ok;
 }
 
-// Returns a flat float array: [inferMs, gpu, n, (x1,y1,x2,y2,score,cls) * n]
+// Returns a flat float array: [inferMs, gpu, n, (x1,y1,x2,y2,score,cls,alpha,dl,dw,dh) * n] (3D NaN if none)
 JNIEXPORT jfloatArray JNICALL Java_dev_sdviz_perception_Detector_nativeDetect(JNIEnv* env, jobject, jobject rgbaBuffer,
                                                                          jint w, jint h, jint rowStride,
                                                                          jint rotation, jfloat conf, jint topK) {
@@ -55,14 +55,15 @@ JNIEXPORT jfloatArray JNICALL Java_dev_sdviz_perception_Detector_nativeDetect(JN
     if (!px) return env->NewFloatArray(0);
     auto dets = g_net->detect(px, w, h, rowStride, rotation, conf, topK);
     const int n = (int)dets.size();
-    std::vector<float> flat(3 + 6 * n);
+    std::vector<float> flat(3 + 10 * n);
     flat[0] = g_net->lastInferMs();
     flat[1] = g_net->usingGpu() ? 1.f : 0.f;
     flat[2] = (float)n;
     for (int i = 0; i < n; ++i) {
-        float* o = &flat[3 + 6 * i];
+        float* o = &flat[3 + 10 * i];
         o[0] = dets[i].x1; o[1] = dets[i].y1; o[2] = dets[i].x2; o[3] = dets[i].y2;
         o[4] = dets[i].score; o[5] = (float)dets[i].cls;
+        o[6] = dets[i].alpha; o[7] = dets[i].dl; o[8] = dets[i].dw; o[9] = dets[i].dh;
     }
     jfloatArray arr = env->NewFloatArray((jsize)flat.size());
     env->SetFloatArrayRegion(arr, 0, (jsize)flat.size(), flat.data());

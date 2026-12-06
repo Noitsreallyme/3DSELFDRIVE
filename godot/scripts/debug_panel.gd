@@ -103,6 +103,27 @@ func _ready() -> void:
 	row2.add_child(_button("Restart", func(): source.use_live(false)))
 	v.add_child(row2)
 
+	v.add_child(_title("MODELS (live camera)"))
+	var opb := CheckButton.new()
+	opb.text = "openpilot driving model (comma.ai): lanes, edges, lead, path"
+	opb.button_pressed = true
+	opb.toggled.connect(_op_toggled)
+	v.add_child(opb)
+	var rr := HBoxContainer.new()
+	rr.add_child(_small("openpilot max rate"))
+	var rate := OptionButton.new()
+	for r in ["2 Hz", "5 Hz", "10 Hz", "20 Hz"]:
+		rate.add_item(r)
+	rate.select(2)
+	rate.item_selected.connect(_op_rate)
+	rr.add_child(rate)
+	v.add_child(rr)
+	var lnb := CheckButton.new()
+	lnb.text = "Our lane model (paint types)"
+	lnb.button_pressed = true
+	lnb.toggled.connect(_lanes_toggled)
+	v.add_child(lnb)
+
 	v.add_child(_title("DISPLAY"))
 	var perf := CheckButton.new()
 	perf.text = "Stats line (top right)"
@@ -148,6 +169,25 @@ func _ready() -> void:
 	v.add_child(_log)
 
 
+func _op_toggled(on: bool) -> void:
+	var pl := source.plugin()
+	if pl:
+		pl.setOpenpilot(on)
+	source.log_event("openpilot model %s" % ("on" if on else "off"))
+
+
+func _op_rate(i: int) -> void:
+	var pl := source.plugin()
+	if pl:
+		pl.setOpenpilotRate([2.0, 5.0, 10.0, 20.0][i])
+
+
+func _lanes_toggled(on: bool) -> void:
+	var pl := source.plugin()
+	if pl:
+		pl.setLanes(on)
+
+
 func on_state(s: PerceptionFrame) -> void:
 	_last = s
 	_frames += 1
@@ -190,6 +230,14 @@ func _process(delta: float) -> void:
 				ln.append("%d:%s %.0f%%" % [l["slot"], PerceptionFrame.LANE_TYPES[clampi(int(l["type"]), 0, 6)], float(l["conf"]) * 100.0])
 			txt += "lanes: %s\n" % ((", ".join(ln) if ln.size() > 0 else "none seen (nothing drawn)") if s.lanes_available
 				else "lane model not installed (no lines drawn)")
+		if source.live:
+			var ops: String = ["not installed (add op_driving.onnx, see docs)", "running", "off", "ERROR (see log)"][clampi(s.op_state, 0, 3)]
+			txt += "openpilot: %s" % ops
+			if s.op_state == 1:
+				txt += " · %.0f ms/run · last result %.1f s ago" % [s.op_ms, s.op_age if not is_nan(s.op_age) else -1.0]
+				if not is_nan(s.op_lead.x) and s.op_lead.x > 0.5:
+					txt += "\n  lead car %.1f m ahead (p %.0f%%)" % [s.op_lead.y, s.op_lead.x * 100.0]
+			txt += "\n"
 		txt += "camera: %s (reason %d)" % [CAM_NAMES[clampi(s.cam_state, 0, 2)], s.cam_reason]
 		if source.live:
 			txt += " · last frame %.2f s ago" % source.seconds_since_frame()
@@ -234,6 +282,11 @@ func _draw_bev() -> void:
 		for q in _last.ego_path:
 			pts.append(Vector2(ox + q.x * k, oy - q.y * k))
 		_bev.draw_polyline(pts, Color("3fa9f5"), 3.0, true)
+	if _last.op_plan.size() > 0:
+		var pp := PackedVector2Array([Vector2(ox, oy)])
+		for q in _last.op_plan:
+			pp.append(Vector2(ox + q.x * k, oy - q.y * k))
+		_bev.draw_polyline(pp, Color("f5a524"), 2.0, true)  # openpilot's planned path
 	for o in _last.objects:
 		var p: Vector3 = o["pos"]
 		if p.z < 0 or p.z > 60 or absf(p.x) > r.size.x / 2.0 / k:

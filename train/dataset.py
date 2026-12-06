@@ -27,13 +27,42 @@ FILL = 114
 # (left-turn arrows are merged into plain states), so hflip is safe.
 
 
+NCOL = 10  # cls, box (4), then optional 3D: sin(alpha), cos(alpha), log(L/Lp), log(W/Wp), log(H/Hp) (NaN = none)
+
+
 def read_labels(img_path: Path) -> np.ndarray:
-    """-> (N, 5) [cls, cx, cy, w, h] normalized."""
+    """-> (N, 10) [cls, cx, cy, w, h, sin_a, cos_a, dL, dW, dH] normalized box; 3D columns NaN when the
+    label line has only 5 values (most datasets). alpha = observed (local) yaw, see data/convert_zod.py."""
     p = label_path_for(img_path)
     if not p.exists():
-        return np.zeros((0, 5), np.float32)
-    rows = [l.split() for l in p.read_text().splitlines() if l.strip()]
-    return np.array(rows, np.float32).reshape(-1, 5)
+        return np.zeros((0, NCOL), np.float32)
+    out = []
+    for l in p.read_text().splitlines():
+        v = l.split()
+        if len(v) >= 5:
+            out.append([float(x) for x in v[:NCOL]] + [float("nan")] * (NCOL - min(len(v), NCOL)))
+    return np.array(out, np.float32).reshape(-1, NCOL)
+
+
+def _to_px(lab: np.ndarray, w: float, h: float) -> np.ndarray:
+    """normalized labels -> (N, 10) [cls, x1, y1, x2, y2, 3D...] in pixels"""
+    boxes = np.full((len(lab), NCOL), np.nan, np.float32)
+    if len(lab):
+        boxes[:, 0] = lab[:, 0]
+        boxes[:, 1] = (lab[:, 1] - lab[:, 3] / 2) * w
+        boxes[:, 2] = (lab[:, 2] - lab[:, 4] / 2) * h
+        boxes[:, 3] = (lab[:, 1] + lab[:, 3] / 2) * w
+        boxes[:, 4] = (lab[:, 2] + lab[:, 4] / 2) * h
+        boxes[:, 5:] = lab[:, 5:]
+    return boxes
+
+
+def _hflip(boxes: np.ndarray, S: float) -> None:
+    """mirror in place: x swaps, and the observed yaw changes sign (sin -> -sin)"""
+    x1 = S - boxes[:, 3]
+    boxes[:, 3] = S - boxes[:, 1]
+    boxes[:, 1] = x1
+    boxes[:, 5] = -boxes[:, 5]
 
 
 def letterbox(img: np.ndarray, size: int) -> tuple[np.ndarray, float, int, int]:
@@ -88,15 +117,7 @@ class DriveDataset(Dataset):
         if img is None:
             img = np.full((self.imgsz, self.imgsz, 3), FILL, np.uint8)
         h, w = img.shape[:2]
-        lab = read_labels(self.files[i])
-        boxes = np.zeros((len(lab), 5), np.float32)
-        if len(lab):
-            boxes[:, 0] = lab[:, 0]
-            boxes[:, 1] = (lab[:, 1] - lab[:, 3] / 2) * w
-            boxes[:, 2] = (lab[:, 2] - lab[:, 4] / 2) * h
-            boxes[:, 3] = (lab[:, 1] + lab[:, 3] / 2) * w
-            boxes[:, 4] = (lab[:, 2] + lab[:, 4] / 2) * h
-        return img, boxes
+        return img, _to_px(read_labels(self.files[i]), w, h)
 
     def _affine(self, img, boxes, out_size, scale, tx, ty):
         """Scale + translate into an out_size canvas."""
@@ -140,7 +161,7 @@ class DriveDataset(Dataset):
             b[:, [1, 3]] = b[:, [1, 3]].clip(x1, x2)
             b[:, [2, 4]] = b[:, [2, 4]].clip(y1, y2)
             all_b.append(b)
-        return canvas, np.concatenate(all_b) if all_b else np.zeros((0, 5), np.float32)
+        return canvas, np.concatenate(all_b) if all_b else np.zeros((0, NCOL), np.float32)
 
     def _photometric(self, img):
         hsv = cv2.cvtColor(img, cv2.COLOR_BGR2HSV).astype(np.float32)
@@ -159,15 +180,7 @@ class DriveDataset(Dataset):
             b, w, h = read_bytes(self.files[i])
         except (OSError, ValueError):
             return None
-        lab = read_labels(self.files[i])
-        boxes = np.zeros((len(lab), 5), np.float32)
-        if len(lab):
-            boxes[:, 0] = lab[:, 0]
-            boxes[:, 1] = (lab[:, 1] - lab[:, 3] / 2) * w
-            boxes[:, 2] = (lab[:, 2] - lab[:, 4] / 2) * h
-            boxes[:, 3] = (lab[:, 1] + lab[:, 3] / 2) * w
-            boxes[:, 4] = (lab[:, 2] + lab[:, 4] / 2) * h
-        return b, w, h, boxes
+        return b, w, h, _to_px(read_labels(self.files[i]), w, h)
 
     @staticmethod
     def _move(boxes, s, tx, ty):
@@ -197,11 +210,11 @@ class DriveDataset(Dataset):
                 bx[:, [1, 3]] = bx[:, [1, 3]].clip(x1, x2)
                 bx[:, [2, 4]] = bx[:, [2, 4]].clip(y1, y2)
                 all_b.append(bx)
-            boxes = np.concatenate(all_b) if all_b else np.zeros((0, 5), np.float32)
+            boxes = np.concatenate(all_b) if all_b else np.zeros((0, NCOL), np.float32)
         else:
             m = self._load_meta(i)
             if m is None:
-                boxes = np.zeros((0, 5), np.float32)
+                boxes = np.zeros((0, NCOL), np.float32)
             else:
                 b, w, h, bx = m
                 s = S / max(w, h)
@@ -218,21 +231,20 @@ class DriveDataset(Dataset):
             photo = [random.uniform(0.6, 1.4), random.uniform(0.7, 1.3), 1.0 if random.random() < 0.3 else 0.0]
             if random.random() < 0.5:
                 flip = True
-                x1 = S - boxes[:, 3]
-                boxes[:, 3] = S - boxes[:, 1]
-                boxes[:, 1] = x1
+                _hflip(boxes, S)
         return parts, photo, flip, self._finish_targets(boxes)
 
     def _finish_targets(self, boxes):
         if len(boxes):
-            boxes[:, 1:] = boxes[:, 1:].clip(0, self.imgsz - 1e-3)
+            boxes[:, 1:5] = boxes[:, 1:5].clip(0, self.imgsz - 1e-3)
             keep = ((boxes[:, 3] - boxes[:, 1]) >= self.min_box_px) & ((boxes[:, 4] - boxes[:, 2]) >= self.min_box_px)
             boxes = boxes[keep]
-        hm, wh, off, ind, mask = self._targets(boxes)
+        hm, wh, off, ind, mask, rot, dim, m3d = self._targets(boxes)
         gt = np.zeros((self.max_objs, 5), np.float32)
         k = min(len(boxes), self.max_objs)
-        gt[:k] = boxes[:k]
-        return {"hm": hm, "wh": wh, "off": off, "ind": ind, "mask": mask, "gt": gt, "ngt": np.int64(k)}
+        gt[:k] = boxes[:k, :5]
+        return {"hm": hm, "wh": wh, "off": off, "ind": ind, "mask": mask, "gt": gt, "ngt": np.int64(k),
+                "rot": rot, "dim": dim, "m3d": m3d}
 
     # ---------- targets ----------
     def _targets(self, boxes):
@@ -243,8 +255,12 @@ class DriveDataset(Dataset):
         off = np.zeros((self.max_objs, 2), np.float32)
         ind = np.zeros((self.max_objs,), np.int64)
         mask = np.zeros((self.max_objs,), np.float32)
+        rot = np.zeros((self.max_objs, 2), np.float32)
+        dim = np.zeros((self.max_objs, 3), np.float32)
+        m3d = np.zeros((self.max_objs,), np.float32)
         n = 0
-        for c, x1, y1, x2, y2 in boxes:
+        for row in boxes:
+            c, x1, y1, x2, y2 = row[:5]
             bw, bh = x2 - x1, y2 - y1
             if bw < self.min_box_px or bh < self.min_box_px or n >= self.max_objs:
                 continue
@@ -256,8 +272,12 @@ class DriveDataset(Dataset):
             off[n] = (cx - ix, cy - iy)
             ind[n] = iy * W + ix
             mask[n] = 1
+            if not np.isnan(row[5:]).any():
+                rot[n] = row[5:7]
+                dim[n] = row[7:10]
+                m3d[n] = 1
             n += 1
-        return hm, wh, off, ind, mask
+        return hm, wh, off, ind, mask, rot, dim, m3d
 
     def __getitem__(self, i):
         if self.gpu:
@@ -270,20 +290,19 @@ class DriveDataset(Dataset):
             img = self._photometric(img)
             if random.random() < 0.5:
                 img = img[:, ::-1].copy()
-                x1 = self.imgsz - boxes[:, 3]
-                boxes[:, 3] = self.imgsz - boxes[:, 1]
-                boxes[:, 1] = x1
+                _hflip(boxes, self.imgsz)
         if len(boxes):
-            boxes[:, 1:] = boxes[:, 1:].clip(0, self.imgsz - 1e-3)
+            boxes[:, 1:5] = boxes[:, 1:5].clip(0, self.imgsz - 1e-3)
             keep = ((boxes[:, 3] - boxes[:, 1]) >= self.min_box_px) & ((boxes[:, 4] - boxes[:, 2]) >= self.min_box_px)
             boxes = boxes[keep]
         x = torch.from_numpy(cv2.cvtColor(img, cv2.COLOR_BGR2RGB).transpose(2, 0, 1).copy()).float()  # 0..255, normalized inside SDNet
-        hm, wh, off, ind, mask = self._targets(boxes)
+        hm, wh, off, ind, mask, rot, dim, m3d = self._targets(boxes)
         gt = np.zeros((self.max_objs, 5), np.float32)  # for eval: cls,x1,y1,x2,y2 (input px)
         k = min(len(boxes), self.max_objs)
-        gt[:k] = boxes[:k]
+        gt[:k] = boxes[:k, :5]
         return x, {
             "hm": torch.from_numpy(hm), "wh": torch.from_numpy(wh), "off": torch.from_numpy(off),
             "ind": torch.from_numpy(ind), "mask": torch.from_numpy(mask),
             "gt": torch.from_numpy(gt), "ngt": torch.tensor(k),
+            "rot": torch.from_numpy(rot), "dim": torch.from_numpy(dim), "m3d": torch.from_numpy(m3d),
         }

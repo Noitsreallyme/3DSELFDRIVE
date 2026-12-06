@@ -13,3 +13,5 @@ android/models/sdnet*
 godot/.godot/
 godot/android/build/
 *.zip
+android/models/sdlane*
+android/models/op_driving*

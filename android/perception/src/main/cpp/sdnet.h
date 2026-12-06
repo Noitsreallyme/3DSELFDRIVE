@@ -2,6 +2,7 @@
 // train/dataset.py (letterbox) and train/loss_decode.py (decode).
 #pragma once
 
+#include <cmath>
 #include <string>
 #include <vector>
 
@@ -15,6 +16,8 @@ struct Detection {
     float x1, y1, x2, y2;  // pixels in the upright camera frame
     float score;
     int cls;
+    // 3D heads (NaN when the model has none): observed yaw alpha (rad) and log(size / class prior) L, W, H
+    float alpha = NAN, dl = NAN, dw = NAN, dh = NAN;
 };
 
 class SDNet {

@@ -21,7 +21,7 @@ android {
         targetCompatibility = JavaVersion.VERSION_17
     }
     kotlinOptions { jvmTarget = "17" }
-    androidResources { noCompress += listOf("bin", "param") }
+    androidResources { noCompress += listOf("bin", "param", "onnx") }
     // The trained model (sdnet-int8.ncnn.param/.bin + sdnet.json) lives in android/models/
     // and is packaged into this library, so both the debug app and the Godot app get it.
     sourceSets["main"].assets.srcDirs("../models")
@@ -33,4 +33,6 @@ dependencies {
     api("androidx.camera:camera-camera2:$camerax")
     api("androidx.camera:camera-lifecycle:$camerax")
     implementation("androidx.core:core-ktx:1.15.0")
+    // comma.ai openpilot driving model (optional asset op_driving.onnx) runs on ONNX Runtime
+    api("com.microsoft.onnxruntime:onnxruntime-android:1.28.0")
 }
